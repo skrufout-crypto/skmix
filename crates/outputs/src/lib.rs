@@ -5,7 +5,7 @@
 // Both directions share a single copy of each C++ shim, including its
 // per-device exclusion state. The native libraries are linked by inputs.
 #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
-use inputs as _;
+use skmix_inputs as _;
 
 #[cfg(feature = "aja-ntv2")]
 pub mod aja_out;

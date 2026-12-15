@@ -21,12 +21,13 @@ ffmpeg = [
     "dep:fs2", "dep:mixer", "dep:libc", "dep:skmix_config", "dep:skmix_core",
     "dep:tracing", "dep:crossbeam-channel", "dep:parking_lot",
 ]
-ndi = ["dep:mixer", "dep:libloading", "inputs/ndi", "dep:skmix_config", "dep:skmix_core", "dep:crossbeam-channel"]
-srt = ["ffmpeg", "dep:bindgen", "dep:pkg-config", "dep:socket2", "inputs/srt"]
-bench-live = ["ffmpeg", "ndi", "srt", "encode/gpl-codecs", "inputs/ffmpeg", "inputs/ndi", "mixer/gpu"]
-decklink = ["dep:inputs", "inputs/decklink", "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel"]
-aja-ntv2 = ["dep:inputs", "inputs/aja-ntv2", "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel"]
+ndi = ["dep:mixer", "dep:libloading", "skmix_inputs/ndi", "dep:skmix_config", "dep:skmix_core", "dep:crossbeam-channel"]
+srt = ["ffmpeg", "dep:bindgen", "dep:pkg-config", "dep:socket2", "skmix_inputs/srt"]
+bench-live = ["ffmpeg", "ndi", "srt", "encode/gpl-codecs", "skmix_inputs/ffmpeg", "skmix_inputs/ndi", "mixer/gpu"]
+decklink = ["dep:skmix_inputs", "skmix_inputs/decklink", "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel"]
+aja-ntv2 = ["dep:skmix_inputs", "skmix_inputs/aja-ntv2", "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel"]
 hdmi = [
+    "dep:skmix_inputs",
     "dep:wgpu", "dep:winit", "dep:cpal", "dep:pollster", "dep:crossbeam-queue", "mixer/gpu",
     "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel",
 ]
@@ -40,7 +41,8 @@ name = "hdmi_bench"
 required-features = ["hdmi"]
 
 [dependencies]
-inputs = { workspace = true, optional = true }
+# Distinguish the optional dependency from workspace CLI flags such as inputs/ndi.
+skmix_inputs = { package = "inputs", path = "../inputs", default-features = false, optional = true }
 bytemuck = { workspace = true, optional = true }
 wgpu = { version = "24", optional = true }
 winit = { version = "0.30", optional = true }
@@ -67,7 +69,6 @@ pkg-config = { version = "0.3", optional = true }
 
 [dev-dependencies]
 bytemuck.workspace = true
-inputs.workspace = true
 mixer = { path = "../mixer", default-features = false }
 tempfile.workspace = true
 tracing-subscriber.workspace = true

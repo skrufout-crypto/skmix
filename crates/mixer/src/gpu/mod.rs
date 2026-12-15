@@ -15,6 +15,11 @@ use crate::{ProgramFrame, ProgramPools, RenderJob, SLATE};
 use processing::{Pipelines, Surface};
 use transfer::{buffer, Readback, Timer, PACKED_BYTES, RING};
 
+// A slow swapchain can hold the device fence across multiple 60p ticks.
+// Reserve extra *upload* pages only for a views-only consumer. The packed
+// download ring and its three-frame admission limit stay unchanged.
+const VIEW_PAGES: usize = RING * 2;
+
 /// Shared device and sampled 1920x1080 RGBA16F views for GUI and HDMI.
 /// The pointers select live GPU surfaces, not immutable frame snapshots.
 #[derive(Clone, Debug)]
@@ -29,7 +34,8 @@ pub struct GpuViews {
 
 pub struct GpuBackend {
     instance: Arc<wgpu::Instance>,
-    download: [bool; RING],
+    download: [bool; VIEW_PAGES],
+    upload_pages: usize,
     adapter: Arc<Adapter>,
     device: Arc<Device>,
     queue: Arc<Queue>,
@@ -113,7 +119,8 @@ impl GpuBackend {
         Ok(Self {
             instance: Arc::new(instance),
             adapter: Arc::new(adapter),
-            download: [false; RING],
+            download: [false; VIEW_PAGES],
+            upload_pages: RING,
             device: Arc::new(device),
             queue: Arc::new(queue),
             pipelines,
@@ -139,14 +146,33 @@ impl GpuBackend {
             .ok_or(MediaError::InvalidChannel(
                 u8::try_from(slot).unwrap_or(u8::MAX),
             ))?;
-        surface.upload(&self.device, &self.pipelines, index, frame)
+        surface.upload(
+            &self.device,
+            &self.pipelines,
+            index,
+            self.upload_pages,
+            frame,
+        )
+    }
+
+    pub(super) fn capacity(&mut self, readback: bool) -> usize {
+        if readback {
+            return RING;
+        }
+        // Expand only while the live span is contiguous. A wrapped span
+        // becomes contiguous again when its head reaches zero. Never move a
+        // buffer which is being remapped by wgpu.
+        if self.first + self.pending <= RING {
+            self.upload_pages = VIEW_PAGES;
+        }
+        self.upload_pages
     }
 
     fn next(&self) -> Result<usize, MediaError> {
-        if self.pending == RING {
+        if self.pending == self.upload_pages {
             return Err(MediaError::QueueFull);
         }
-        Ok((self.first + self.pending) % RING)
+        Ok((self.first + self.pending) % self.upload_pages)
     }
 
     /// Submit queued image changes and pack the selected program.
@@ -159,6 +185,9 @@ impl GpuBackend {
 
     pub(super) fn submit_for(&mut self, job: RenderJob, readback: bool) -> Result<(), MediaError> {
         let index = self.next()?;
+        if readback && self.pending >= RING {
+            return Err(MediaError::QueueFull);
+        }
         self.download[index] = readback;
         let mut encoder = self
             .device
@@ -184,7 +213,7 @@ impl GpuBackend {
                 self.surfaces[job.source()].pack(&mut pass, &self.pipelines, job.uyvy);
             }
         }
-        let slot = &mut self.readbacks[index];
+        let slot = &mut self.readbacks[index % RING];
         if readback {
             slot.copy(&mut encoder, &self.packed, self.timer.as_ref(), job.uyvy);
         }
@@ -217,7 +246,7 @@ impl GpuBackend {
         // Upload pages must finish remapping even for GPU-only submissions.
         // Never consult an unused or stale download page for these frames.
         let mapped = if self.download[index] {
-            self.readbacks[index].ready()
+            self.readbacks[index % RING].ready()
         } else {
             Ok(true)
         };
@@ -229,13 +258,13 @@ impl GpuBackend {
         if matches!(ready, Ok(false)) {
             return Ok(None);
         }
-        self.first = (index + 1) % RING;
+        self.first = (index + 1) % self.upload_pages;
         self.pending -= 1;
         ready?;
         if !self.download[index] {
             return Ok(None);
         }
-        self.readbacks[index]
+        self.readbacks[index % RING]
             .take(self.timer.as_ref(), pools)
             .map(Some)
     }

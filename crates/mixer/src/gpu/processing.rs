@@ -216,7 +216,7 @@ impl Scale {
 
 struct Source {
     layout: Layout,
-    pages: [Page; RING],
+    pages: Vec<Page>,
     raw: Buffer,
     decode: BindGroup,
     scale: Option<Scale>,
@@ -253,7 +253,7 @@ impl Source {
             .map(|view| Scale::new(device, pipelines, view, output, layout));
         Self {
             layout,
-            pages: std::array::from_fn(|_| Page::upload(device, layout.bytes)),
+            pages: Vec::with_capacity(RING),
             raw,
             decode,
             scale,
@@ -304,6 +304,7 @@ impl Surface {
         device: &Device,
         pipelines: &Pipelines,
         index: usize,
+        page_count: usize,
         frame: &VideoFrame,
     ) -> Result<(), MediaError> {
         let layout = Layout::new(frame, &device.limits())?;
@@ -314,7 +315,12 @@ impl Surface {
         {
             self.source = Some(Source::new(device, pipelines, &self.writable, layout));
         }
-        let source = self.source.as_ref().ok_or(MediaError::DeviceUnavailable)?;
+        let source = self.source.as_mut().ok_or(MediaError::DeviceUnavailable)?;
+        if source.pages.len() < page_count {
+            source
+                .pages
+                .resize_with(page_count, || Page::upload(device, layout.bytes));
+        }
         source.pages[index].write(&frame.buffer.as_slice()[..frame.valid_bytes])?;
         self.dirty = true;
         Ok(())
@@ -371,6 +377,7 @@ impl Surface {
     pub(super) fn ready(&self, i: usize) -> Result<bool, MediaError> {
         self.source
             .as_ref()
-            .map_or(Ok(true), |source| source.pages[i].ready())
+            .and_then(|source| source.pages.get(i))
+            .map_or(Ok(true), Page::ready)
     }
 }

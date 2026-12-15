@@ -46,6 +46,44 @@ fn v210_shader_matches_reference_and_ring_recovers() {
     check_ring(&mut gpu);
     check_gpu_only_transition(&mut gpu);
     check_repeated_uploads(&mut gpu);
+    check_view_pages(&mut gpu);
+}
+
+fn check_view_pages(gpu: &mut GpuBackend) {
+    let pools = ProgramPools::new(1);
+    let pool = FramePool::new("upload", 1, crate::NV12_BYTES);
+    let format = VideoFormat {
+        width: 1920,
+        height: 1080,
+        pixel_format: PixelFormat::Nv12,
+        color_matrix: ColorMatrix::Bt709,
+        color_range: ColorRange::Limited,
+        source_fps: None,
+    };
+    let frame = VideoFrame::new(
+        pool.try_acquire_shared().unwrap(),
+        format,
+        1,
+        Pts90k(0),
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(gpu.capacity(false), VIEW_PAGES);
+    for seq in 0..VIEW_PAGES {
+        gpu.upload(0, &frame).unwrap();
+        gpu.submit_for(job(seq as u64), false).unwrap();
+    }
+    assert!(matches!(gpu.upload(0, &frame), Err(MediaError::QueueFull)));
+    assert_eq!(gpu.capacity(true), RING);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while gpu.pending() != 0 {
+        assert!(Instant::now() < deadline);
+        assert!(gpu.poll(&pools).unwrap().is_none());
+    }
+    assert_eq!(pools.nv12.stats().total_acquires, 0);
+    assert_eq!(pools.uyvy.stats().total_acquires, 0);
+    check_ring(gpu);
 }
 
 fn check_gpu_only_transition(gpu: &mut GpuBackend) {

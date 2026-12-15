@@ -6,7 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use inputs::{InputPools, NdiFinder, NdiInput};
 use outputs::NdiOutput;
 use skmix_config::NdiOutputConfig;
 use skmix_core::{
@@ -14,6 +13,7 @@ use skmix_core::{
     MediaError, PixelFormat, Pts90k, RawVideoOutput, VideoFormat, VideoFrame, VideoInput,
     BUFFER_ALIGNMENT,
 };
+use skmix_inputs::{InputPools, NdiFinder, NdiInput};
 
 const VIDEO_BYTES: usize = 1920 * 1080 * 2;
 const AUDIO_BYTES: usize = 800 * 8;

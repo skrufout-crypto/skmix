@@ -1,5 +1,4 @@
 use super::{Case, FPS, SECOND};
-use inputs::{InputPools, Mp4LoopInput, NdiFinder, NdiInput, TestPatternInput};
 use mixer::{
     BackendChoice, MixerEngine, MixerSession, MixerSink, ProgramFrame, ProgramPools, RenderJob,
 };
@@ -11,6 +10,7 @@ use skmix_core::{
     FramePool, InputSender, MasterClock, PixelFormat, TelemetrySnapshot, VideoFormat, VideoFrame,
     VideoInput,
 };
+use skmix_inputs::{InputPools, Mp4LoopInput, NdiFinder, NdiInput, TestPatternInput};
 use std::{
     env,
     fs::{self, File},

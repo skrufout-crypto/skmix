@@ -5,7 +5,6 @@
 #[path = "sdi_bench/loopback.rs"]
 mod loopback;
 
-use inputs::{DeckLinkInput, InputPools, Mp4LoopInput, TestPatternInput};
 use loopback::ReturnPath;
 use mixer::{BackendChoice, MixerEngine, MixerSession, MixerSink, ProgramFrame, ProgramPools};
 use outputs::live::{Broadcast, ProgramSink};
@@ -15,6 +14,7 @@ use skmix_core::{
     AudioFrame, ChannelId, ControlCommand, FramePool, FrameRate, InputSender, MediaError, OutputId,
     OutputStatus, TelemetrySnapshot, VideoInput,
 };
+use skmix_inputs::{DeckLinkInput, InputPools, Mp4LoopInput, TestPatternInput};
 use std::{
     env,
     path::PathBuf,

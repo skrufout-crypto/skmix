@@ -13,12 +13,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use inputs::{InputPools, SrtConfig, SrtInput};
 use outputs::SrtOutput;
 use skmix_config::{SecretString, SrtMode, SrtOutputConfig};
 use skmix_core::{
     AudioFormat, ChannelId, FramePool, InputReceiver, InputSender, MediaError, VideoInput,
 };
+use skmix_inputs::{InputPools, SrtConfig, SrtInput};
 
 fn config(mode: SrtMode) -> SrtOutputConfig {
     let port = UdpSocket::bind(("127.0.0.1", 0))

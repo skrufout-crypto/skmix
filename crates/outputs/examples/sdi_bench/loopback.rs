@@ -1,12 +1,12 @@
 //! Optional physical return path. Marker copies belong exclusively to the
 //! bench. The production SDI sender always receives immutable Program leases.
-use inputs::{DeckLinkInput, InputPools};
 use serde_json::{json, Value};
 use skmix_config::{DeckLinkDuplex, InputSourceConfig, SdiPixelFormat};
 use skmix_core::{
     AudioFrame, ChannelId, FramePool, FrameRate, InputReceiver, InputSender, InputStatus,
     MediaError, PixelFormat, VideoFrame, VideoInput,
 };
+use skmix_inputs::{DeckLinkInput, InputPools};
 use std::time::Instant;
 
 const ROW: usize = 1920 * 2;

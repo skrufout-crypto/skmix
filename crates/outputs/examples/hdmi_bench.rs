@@ -12,7 +12,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use inputs::{InputPools, TestPatternInput};
 use mixer::{
     BackendChoice, GpuViews, MixerEngine, MixerSession, MixerSink, ProgramFrame, ProgramPools,
     RenderJob,
@@ -26,6 +25,7 @@ use skmix_core::{
     AudioFrame, ChannelId, ClockTick, FramePool, FrameRate, InputSender, InputStatus, MediaError,
     TelemetrySnapshot, VideoInput,
 };
+use skmix_inputs::{InputPools, TestPatternInput};
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,

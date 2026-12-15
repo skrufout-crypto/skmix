@@ -392,10 +392,10 @@ impl MixerEngine {
         inputs: &[InputReceiver; 4],
         nv12: bool,
     ) -> Result<Option<RenderJob>, MediaError> {
-        let capacity = if matches!(self.backend, Backend::Cpu(_)) {
-            1
-        } else {
-            3
+        let capacity = match &mut self.backend {
+            Backend::Cpu(_) => 1,
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(gpu) => gpu.capacity(nv12 || self.uyvy),
         };
         let available = self.pending < capacity;
         for (i, input) in inputs.iter().enumerate() {
