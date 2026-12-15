@@ -4,6 +4,48 @@ use inputs::{from_config, InputPools};
 use skmix_config::InputSourceConfig as Source;
 use skmix_core::{ChannelId, FramePool, FrameRate};
 
+#[test]
+fn network_adapters_are_lazy_and_respect_build_features() {
+    let id = ChannelId::ALL[0];
+    let pools = pools();
+    let mut channel = skmix_config::InputChannelConfig {
+        label: "camera".into(),
+        audio_channel_pair: 7,
+        source: Source::Ndi {
+            source_name: "studio".into(),
+            allow_low_bandwidth: true,
+        },
+    };
+    let create = |item: &skmix_config::InputChannelConfig| {
+        inputs::from_channel_config(id, pools.clone(), item, FrameRate::Fps60)
+    };
+    let ndi = create(&channel);
+    assert_eq!(ndi.is_ok(), cfg!(feature = "ndi"));
+    if let Ok(input) = ndi {
+        assert_eq!(input.unwrap().channel(), id);
+    }
+    channel.audio_channel_pair = 8;
+    assert!(
+        matches!(create(&channel), Err(skmix_core::MediaError::InvalidConfig(s)) if s.contains("pair"))
+    );
+    channel.audio_channel_pair = 0;
+    channel.source = Source::Srt {
+        mode: skmix_config::SrtMode::Listener,
+        address: "127.0.0.1".into(),
+        port: 9000,
+        latency_ms: 120,
+        passphrase: None,
+        stream_id: None,
+    };
+    let srt = create(&channel);
+    assert_eq!(srt.is_ok(), cfg!(feature = "srt"));
+    if let Ok(input) = srt {
+        assert_eq!(input.unwrap().channel(), id);
+    }
+    assert_eq!(pools.video.stats().total_acquires, 0);
+    assert_eq!(pools.audio.stats().total_acquires, 0);
+}
+
 fn pools() -> InputPools {
     InputPools {
         video: FramePool::new("factory-video", 1, 256),

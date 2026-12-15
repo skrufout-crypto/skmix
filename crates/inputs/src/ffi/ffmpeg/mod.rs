@@ -16,6 +16,7 @@ use ffmpeg_sys_next as av;
 use skmix_core::{AudioFrame, FramePool, MediaError, Pts90k, VideoFrame};
 
 use self::{audio::Audio, codec::Codec, demux::Demux};
+pub(crate) use codec::DecodeDevice;
 
 type Time = av::AVRational;
 const TICKS: Time = Time {
@@ -138,6 +139,30 @@ impl Decoder {
         stop: Arc<AtomicBool>,
     ) -> Result<Self, MediaError> {
         let demux = Demux::open(url, is_mp4, timeout, stop)?;
+        Self::from_demux(
+            demux,
+            is_mp4,
+            hw_decode.then(DecodeDevice::default).as_mut(),
+        )
+    }
+
+    #[cfg(feature = "srt")]
+    pub(crate) fn open_srt(
+        socket: crate::ffi::srt::SrtSocket,
+        device: Option<&mut DecodeDevice>,
+        stop: Arc<AtomicBool>,
+        stats: Arc<std::sync::Mutex<crate::ffi::srt::SrtStats>>,
+    ) -> Result<Self, MediaError> {
+        let avio = crate::ffi::srt::Avio::new(socket, Arc::clone(&stop), stats)?;
+        let demux = Demux::open_srt(avio, stop)?;
+        Self::from_demux(demux, false, device)
+    }
+
+    fn from_demux(
+        demux: Demux,
+        is_mp4: bool,
+        device: Option<&mut DecodeDevice>,
+    ) -> Result<Self, MediaError> {
         let stream = demux
             .stream(av::AVMediaType::AVMEDIA_TYPE_VIDEO)
             .ok_or(if is_mp4 {
@@ -145,17 +170,17 @@ impl Decoder {
             } else {
                 MediaError::SignalLost
             })?;
-        let video = if hw_decode {
-            Codec::open(stream, true).or_else(|_| {
+        let video = if let Some(device) = device {
+            Codec::open(stream, Some(device)).or_else(|_| {
                 tracing::warn!("hardware H.264 initialization failed, falling back to software");
-                Codec::open(stream, false)
+                Codec::open(stream, None)
             })?
         } else {
-            Codec::open(stream, false)?
+            Codec::open(stream, None)?
         };
         let audio = demux
             .stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO)
-            .map(|stream| Codec::open(stream, false))
+            .map(|stream| Codec::open(stream, None))
             .transpose()?;
         Ok(Self {
             frame: Frame::new()?,

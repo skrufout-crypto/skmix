@@ -99,6 +99,8 @@ pub(super) struct Demux {
     ctx: *mut av::AVFormatContext,
     callback: Arc<Interrupt>,
     mp4: bool,
+    #[cfg(feature = "srt")]
+    avio: Option<crate::ffi::srt::Avio>,
 }
 
 impl Demux {
@@ -108,6 +110,41 @@ impl Demux {
         timeout: Duration,
         stop: Arc<AtomicBool>,
     ) -> Result<Self, MediaError> {
+        let timeout_us =
+            u64::try_from(timeout.as_micros()).map_err(|_| MediaError::SizeOverflow)?;
+        let options = Options::new(url, mp4, timeout_us)?;
+        Self::open_input(
+            url,
+            mp4,
+            timeout_us,
+            stop,
+            options,
+            #[cfg(feature = "srt")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "srt")]
+    pub(super) fn open_srt(
+        avio: crate::ffi::srt::Avio,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, MediaError> {
+        let mut options = Options(ptr::null_mut());
+        options.set(c"format_whitelist", c"mpegts")?;
+        options.set(c"probesize", c"262144")?;
+        options.set(c"analyzeduration", c"150000")?;
+        options.set(c"fpsprobesize", c"3")?;
+        Self::open_input("stream.ts", false, 1_500_000, stop, options, Some(avio))
+    }
+
+    fn open_input(
+        url: &str,
+        mp4: bool,
+        timeout_us: u64,
+        stop: Arc<AtomicBool>,
+        mut options: Options,
+        #[cfg(feature = "srt")] avio: Option<crate::ffi::srt::Avio>,
+    ) -> Result<Self, MediaError> {
         static INIT: OnceLock<i32> = OnceLock::new();
         // SAFETY: Serialized process-wide init, before any adapter invokes
         // libavformat. The native logger could otherwise print credentials.
@@ -116,9 +153,6 @@ impl Demux {
             av::avformat_network_init()
         });
         check(*code, "initialize network")?;
-        let timeout_us =
-            u64::try_from(timeout.as_micros()).map_err(|_| MediaError::SizeOverflow)?;
-        let mut options = Options::new(url, mp4, timeout_us)?;
         let url =
             CString::new(url).map_err(|_| MediaError::InvalidConfig("NUL in source".into()))?;
         let callback = Arc::new(Interrupt {
@@ -133,21 +167,29 @@ impl Demux {
         if ctx.is_null() {
             return Err(MediaError::Fatal("could not allocate demuxer".into()));
         }
-        let mut input = Self { ctx, callback, mp4 };
+        let mut input = Self {
+            ctx,
+            callback,
+            mp4,
+            #[cfg(feature = "srt")]
+            avio,
+        };
         // SAFETY: ctx is uniquely owned and live. The callback points into an
         // Arc allocation retained on success or error. open_input replaces
         // the context pointer with null on failure and consumes used options.
+        // Optional custom IO is owned by input until after native close.
         let rc = unsafe {
             (*input.ctx).interrupt_callback = av::AVIOInterruptCB {
                 callback: Some(interrupt),
                 opaque: Arc::as_ptr(&input.callback).cast_mut().cast(),
             };
-            av::avformat_open_input(
-                &raw mut input.ctx,
-                url.as_ptr(),
-                ptr::null_mut(),
-                &raw mut options.0,
-            )
+            let format = ptr::null();
+            #[cfg(feature = "srt")]
+            let format = input
+                .avio
+                .as_mut()
+                .map_or(format, |io| io.attach(&mut *input.ctx));
+            av::avformat_open_input(&raw mut input.ctx, url.as_ptr(), format, &raw mut options.0)
         };
         input.io_result(rc, "open input")?;
         input.callback.arm()?;

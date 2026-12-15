@@ -33,6 +33,8 @@ jobs:
       - run: cargo build --locked --workspace --no-default-features
       - run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
       - run: cargo test --locked --workspace --no-default-features -- --nocapture
+      - run: cargo clippy --locked --workspace --all-targets --features inputs/ndi -- -D warnings
+      - run: cargo test --locked --workspace --features inputs/ndi -- --nocapture
       - name: Verify the allocation counter and clock on the virtual runner
         env:
           SKMIX_VIRTUAL_CI: "1"
@@ -78,6 +80,22 @@ jobs:
       - run: cargo build --locked --workspace --features inputs/ffmpeg
       - run: cargo clippy --locked --workspace --all-targets --features inputs/ffmpeg -- -D warnings
       - run: cargo test --locked --workspace --features inputs/ffmpeg -- --nocapture
+      - name: Install system libsrt with OpenSSL
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends libsrt-openssl-dev
+      - name: Extract the pinned Haivision SRT SDK for MSVC x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = "$env:RUNNER_TEMP\libsrt-1.5.7.exe"
+          curl.exe -fsSL --retry 3 "https://github.com/Haivision/srt/releases/download/v1.5.7/libsrt-1.5.7.exe" -o $archive
+          if ($LASTEXITCODE -ne 0) { throw 'SRT download failed' }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'ce71c6635794b93a011410775358ed1f18276fbf51024339597400f04bec0f7e') { throw 'Unexpected SRT digest' }
+          7z x $archive "-o$env:RUNNER_TEMP\srt" 'include\*' 'lib\Release-x64\*' 'libsrt.props' 'LICENSE.txt' -r -y -bso0
+          if ($LASTEXITCODE -ne 0) { throw 'SRT extraction failed' }
+          "SRT_DIR=$env:RUNNER_TEMP\srt" >> $env:GITHUB_ENV
+      - run: cargo clippy --locked --workspace --all-targets --features inputs/srt,inputs/ndi -- -D warnings
+      - run: cargo test --locked --workspace --features inputs/srt -- --nocapture
 
   msrv:
     runs-on: ubuntu-latest

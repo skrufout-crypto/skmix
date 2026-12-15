@@ -2,7 +2,7 @@
 #![deny(unsafe_code)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
-use skmix_config::InputSourceConfig;
+use skmix_config::{InputChannelConfig, InputSourceConfig};
 use skmix_core::{ChannelId, FramePool, FrameRate, MediaError, VideoInput};
 
 pub mod png;
@@ -11,8 +11,16 @@ mod worker;
 pub use png::PngInput;
 pub use test_pattern::TestPatternInput;
 
-#[cfg(feature = "ffmpeg")]
+#[cfg(any(feature = "ffmpeg", feature = "ndi"))]
 mod ffi;
+#[cfg(feature = "ndi")]
+pub mod ndi;
+#[cfg(feature = "ndi")]
+pub use ndi::{NdiFinder, NdiInput};
+#[cfg(feature = "srt")]
+pub mod srt;
+#[cfg(feature = "srt")]
+pub use srt::{SrtConfig, SrtInput, SrtStats};
 #[cfg(feature = "ffmpeg")]
 pub mod h264_stream;
 #[cfg(feature = "ffmpeg")]
@@ -42,6 +50,40 @@ pub fn from_config(
     source: &InputSourceConfig,
     project_rate: FrameRate,
 ) -> Result<Option<Box<dyn VideoInput>>, MediaError> {
+    create(id, pools, source, project_rate, 0)
+}
+
+/// Build from a full channel, including the zero-based NDI audio pair.
+///
+/// # Errors
+/// Rejects invalid pair indices, unavailable features and unsupported sources.
+pub fn from_channel_config(
+    id: ChannelId,
+    pools: InputPools,
+    channel: &InputChannelConfig,
+    project_rate: FrameRate,
+) -> Result<Option<Box<dyn VideoInput>>, MediaError> {
+    create(
+        id,
+        pools,
+        &channel.source,
+        project_rate,
+        channel.audio_channel_pair,
+    )
+}
+
+fn create(
+    id: ChannelId,
+    pools: InputPools,
+    source: &InputSourceConfig,
+    project_rate: FrameRate,
+    audio_pair: u8,
+) -> Result<Option<Box<dyn VideoInput>>, MediaError> {
+    if audio_pair > 7 {
+        return Err(MediaError::InvalidConfig(
+            "audio pair must be in 0..=7".into(),
+        ));
+    }
     let adapter: Box<dyn VideoInput> = match source {
         InputSourceConfig::Disabled => return Ok(None),
         InputSourceConfig::TestPattern {
@@ -75,6 +117,49 @@ pub fn from_config(
         InputSourceConfig::Mp4Loop { .. } | InputSourceConfig::H264Stream { .. } => {
             return Err(MediaError::InvalidConfig(
                 "enable the ffmpeg feature for this source".into(),
+            ))
+        }
+        #[cfg(feature = "ndi")]
+        InputSourceConfig::Ndi {
+            source_name,
+            allow_low_bandwidth,
+        } => Box::new(NdiInput::new(
+            id,
+            pools,
+            source_name.clone(),
+            *allow_low_bandwidth,
+            audio_pair,
+        )),
+        #[cfg(feature = "srt")]
+        InputSourceConfig::Srt {
+            mode,
+            address,
+            port,
+            latency_ms,
+            passphrase,
+            stream_id,
+        } => Box::new(SrtInput::new(
+            id,
+            pools,
+            SrtConfig {
+                mode: *mode,
+                address: address.clone(),
+                port: *port,
+                latency_ms: *latency_ms,
+                passphrase: passphrase.clone(),
+                stream_id: stream_id.clone(),
+            },
+        )),
+        #[cfg(not(feature = "ndi"))]
+        InputSourceConfig::Ndi { .. } => {
+            return Err(MediaError::InvalidConfig(
+                "enable the ndi feature for this source".into(),
+            ))
+        }
+        #[cfg(not(feature = "srt"))]
+        InputSourceConfig::Srt { .. } => {
+            return Err(MediaError::InvalidConfig(
+                "enable the srt feature for this source".into(),
             ))
         }
         _ => return Err(MediaError::UnsupportedFormat),

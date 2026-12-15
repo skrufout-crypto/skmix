@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit handwritten Rust sources before building the optional FFmpeg adapter.
+"""Audit handwritten Rust sources before building the native adapters.
 
 This lexical inventory includes inactive cfg branches. Rustc and Clippy remain
 responsible for expanded macros, lint enforcement and type checking.
@@ -19,7 +19,9 @@ GUARDS = {
 GUARDS["crates/app/src/main.rs"] = "forbid"
 GUARDS["crates/inputs/src/lib.rs"] = "deny"
 GATE = "crates/inputs/src/ffi/mod.rs"
-NATIVE = "crates/inputs/src/ffi/ffmpeg/"
+NATIVE = {
+    name: f"crates/inputs/src/ffi/{name}/" for name in ("ffmpeg", "ndi", "srt")
+}
 
 # Preserve positions while masking literals and comments. A lifetime such as
 # 'a is not a character literal. Rust block comments may nest.
@@ -34,7 +36,7 @@ BLOCK_EDGE = re.compile(r"/\*|\*/")
 RELAX = re.compile(r"\b(?:allow|warn|expect)\s*\([^)]*\bunsafe_code\b")
 GATE_ATTR = re.compile(
     r"#\s*\[\s*(allow\s*\(\s*unsafe_code\s*,?\s*\))\s*\]\s*"
-    r"(?:pub(?:\s*\(\s*crate\s*\))?\s+)?mod\s+ffmpeg\s*;"
+    r"(?:pub(?:\s*\(\s*crate\s*\))?\s+)?mod\s+(ffmpeg|ndi|srt)\s*;"
 )
 UNSAFE = re.compile(r"\bunsafe\b\s*(?:(?P<block>\{)|(?:extern\s+)?(?P<fn>fn)\b)?")
 
@@ -80,12 +82,14 @@ def rationale(comments, line):
 
 def audit(root):
     errors = []
-    blocks = functions = 0
+    counts = dict.fromkeys(NATIVE, 0)
+    functions = function_types = 0
     files = {
         path.relative_to(root).as_posix(): path
         for path in sorted((root / "crates").rglob("*.rs"))
     }
-    for path in sorted((set(GUARDS) | {GATE, NATIVE + "mod.rs"}) - files.keys()):
+    required = set(GUARDS) | {GATE} | {p + "mod.rs" for p in NATIVE.values()}
+    for path in sorted(required - files.keys()):
         errors.append(f"{path}:1 missing required Rust file")
 
     for path, file in files.items():
@@ -102,27 +106,33 @@ def audit(root):
             else:
                 print(f"{path}  {level}(unsafe_code)")
 
-        gate = GATE_ATTR.search(code) if path == GATE else None
-        if path == GATE and not gate:
-            errors.append(f"{path}:1 expected #[allow(unsafe_code)] on mod ffmpeg")
+        gates = {m.start(1): m[2] for m in GATE_ATTR.finditer(code)} if path == GATE else {}
+        if path == GATE and sorted(gates.values()) != sorted(NATIVE):
+            errors.append(f"{path}:1 expected one #[allow(unsafe_code)] per adapter")
         for attr in RELAX.finditer(code):
             line = code.count("\n", 0, attr.start()) + 1
-            if not gate or attr.start() != gate.start(1):
+            if attr.start() not in gates:
                 errors.append(f"{path}:{line} unauthorized relaxation of unsafe_code")
             else:
-                print(f"{path}:{line}  allow(unsafe_code) on mod ffmpeg")
+                print(f"{path}:{line}  allow(unsafe_code) on mod {gates[attr.start()]}")
 
         previous_line = None
         for item in UNSAFE.finditer(code):
             line = code.count("\n", 0, item.start()) + 1
             site = f"{path}:{line}"
-            if not path.startswith(NATIVE):
-                errors.append(f"{site} unsafe outside {NATIVE}")
+            module = next((name for name, prefix in NATIVE.items() if path.startswith(prefix)), None)
+            if module is None:
+                errors.append(f"{site} unsafe outside native adapters")
                 continue
             if item["block"]:
                 kind = "unsafe block"
-                blocks += 1
+                counts[module] += 1
             elif item["fn"]:
+                # Unnamed fn(...) declarations are ABI types, not executable
+                # code. Their actual loads and calls require SAFETY comments.
+                if code[item.end():].lstrip().startswith("("):
+                    function_types += 1
+                    continue
                 kind = "unsafe fn"
                 functions += 1
             else:
@@ -137,7 +147,9 @@ def audit(root):
 
     for error in errors:
         print(f"ERROR {error}", file=sys.stderr)
-    print(f"Rust files={len(files)} blocks={blocks} functions={functions} errors={len(errors)}")
+    print(" ".join(f"{name}={blocks}" for name, blocks in counts.items()))
+    print(f"Rust files={len(files)} blocks={sum(counts.values())} functions={functions} "
+          f"function_types={function_types} errors={len(errors)}")
     return int(bool(errors))
 
 

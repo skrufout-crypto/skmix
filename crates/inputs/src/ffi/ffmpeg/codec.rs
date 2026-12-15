@@ -33,6 +33,24 @@ extern "C" fn select_format(_: *mut av::AVCodecContext, mut formats: *const Pix)
     software
 }
 
+/// One device reference for a channel worker. Each codec owns its own
+/// reference, decode surfaces and frame pools, even on a reconnect.
+pub(crate) struct DecodeDevice(*mut av::AVBufferRef);
+
+impl Default for DecodeDevice {
+    fn default() -> Self {
+        Self(ptr::null_mut())
+    }
+}
+
+impl Drop for DecodeDevice {
+    fn drop(&mut self) {
+        // SAFETY: Null or the unique reference obtained from device creation.
+        // Each live decoder retained an independent reference using av_buffer_ref.
+        unsafe { av::av_buffer_unref(&raw mut self.0) };
+    }
+}
+
 pub(super) struct Codec {
     ctx: *mut av::AVCodecContext,
     pub index: i32,
@@ -44,7 +62,10 @@ pub(super) struct Codec {
 }
 
 impl Codec {
-    pub(super) fn open(stream: &av::AVStream, hw: bool) -> Result<Self, MediaError> {
+    pub(super) fn open(
+        stream: &av::AVStream,
+        device: Option<&mut DecodeDevice>,
+    ) -> Result<Self, MediaError> {
         // SAFETY: The stream borrows the live probed demuxer. FFmpeg owns and
         // initializes its codec parameters until the next demuxer mutation.
         let parameters = unsafe { &*stream.codecpar };
@@ -81,11 +102,12 @@ impl Codec {
                 .unwrap_or(Time { num: 25, den: 1 }),
             matrix: parameters.color_space,
             range: parameters.color_range,
-            gpu: hw,
+            gpu: device.is_some(),
         };
         // SAFETY: New context, live parameters. The copy owns all extradata.
-        // Device creation transfers one reference to ctx, freed even if open
-        // fails. Only native decoder workers call the stateless format selector.
+        // The channel retains the original device. Its live reference is
+        // cloned for ctx, which frees the clone even if open fails. Only
+        // native decoder workers call the stateless format selector.
         let result = unsafe {
             check(
                 av::avcodec_parameters_to_context(ctx, parameters),
@@ -94,15 +116,20 @@ impl Codec {
             (*ctx).pkt_timebase = stream.time_base;
             (*ctx).thread_count = 2;
             (*ctx).thread_type = av::FF_THREAD_SLICE;
-            if hw {
-                if av::av_hwdevice_ctx_create(
-                    &raw mut (*ctx).hw_device_ctx,
-                    GPU.0,
-                    ptr::null(),
-                    ptr::null_mut(),
-                    0,
-                ) < 0
+            if let Some(device) = device {
+                if device.0.is_null()
+                    && av::av_hwdevice_ctx_create(
+                        &raw mut device.0,
+                        GPU.0,
+                        ptr::null(),
+                        ptr::null_mut(),
+                        0,
+                    ) < 0
                 {
+                    return Err(MediaError::DeviceUnavailable);
+                }
+                (*ctx).hw_device_ctx = av::av_buffer_ref(device.0);
+                if (*ctx).hw_device_ctx.is_null() {
                     return Err(MediaError::DeviceUnavailable);
                 }
                 (*ctx).get_format = Some(select_format);

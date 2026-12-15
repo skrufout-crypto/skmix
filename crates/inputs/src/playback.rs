@@ -63,6 +63,8 @@ pub(crate) struct Playback {
     audio: Track,
     offset: i64,
     anchor: Option<(Instant, i64)>,
+    live: bool,
+    previous_video: Option<Instant>,
 }
 
 impl Playback {
@@ -76,11 +78,18 @@ impl Playback {
             audio: Track::default(),
             offset: 0,
             anchor: None,
+            live: false,
+            previous_video: None,
         }
     }
 
     pub(crate) fn videos(&self) -> u64 {
         self.video.sequence
+    }
+
+    #[cfg(feature = "srt")]
+    pub(crate) fn enable_live_pacing(&mut self) {
+        self.live = true;
     }
 
     pub(crate) fn advance(&mut self, duration: i64) -> Result<(), MediaError> {
@@ -93,6 +102,7 @@ impl Playback {
 
     pub(crate) fn reconnect(&mut self) {
         self.anchor = None;
+        self.previous_video = None;
         self.offset = self
             .video
             .last
@@ -102,7 +112,15 @@ impl Playback {
     }
 
     fn pace(&mut self, pts: i64) -> Result<Instant, MediaError> {
-        let (epoch, first) = *self.anchor.get_or_insert_with(|| (Instant::now(), pts));
+        // A small playout reserve absorbs uneven MPEG-TS interleaving.
+        let reserve = if self.live {
+            Duration::from_millis(34)
+        } else {
+            Duration::ZERO
+        };
+        let (epoch, first) = *self
+            .anchor
+            .get_or_insert_with(|| (Instant::now() + reserve, pts));
         let ticks = pts.saturating_sub(first).unsigned_abs();
         let delta = if pts > first {
             Duration::new(
@@ -139,6 +157,17 @@ impl Playback {
                 v.pts = Pts90k(pts);
                 v.sequence = seq;
                 v.capture_instant = self.pace(pts)?;
+                if self.live {
+                    // Bound catch-up after a late burst. Do not shift the
+                    // absolute epoch or drop any source timestamp.
+                    if let Some(last) = self.previous_video {
+                        if !self.stop.wait_precise(last + Duration::from_millis(4)) {
+                            return Err(MediaError::Disconnected);
+                        }
+                    }
+                    v.capture_instant = Instant::now();
+                    self.previous_video = Some(v.capture_instant);
+                }
                 self.sender
                     .set_status(InputStatus::Active { format: v.format });
                 self.sender.push_video(v);
