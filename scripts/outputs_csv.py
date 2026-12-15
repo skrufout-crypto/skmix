@@ -11,8 +11,8 @@ def flatten(data, prefix=""):
         if isinstance(value, dict):
             yield from flatten(value, key + "_")
         elif name == "pools":
-            yield "pool_in_use", value[0]
-            yield "pool_failures", value[1]
+            yield prefix + "pool_in_use", value[0]
+            yield prefix + "pool_failures", value[1]
         elif name != "path":
             yield key, value
 
