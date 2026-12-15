@@ -16,12 +16,12 @@ undocumented_unsafe_blocks = "deny"
 
 [features]
 default = []
-ffmpeg = ["dep:ffmpeg-sys-next", "dep:libc"]
+ffmpeg = ["dep:ffmpeg-sys-next", "dep:libc", "dep:skmix_config"]
 gpl-codecs = ["ffmpeg"]
 
 [dependencies]
 skmix_core.workspace = true
-skmix_config.workspace = true
+skmix_config = { workspace = true, optional = true }
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true

@@ -16,8 +16,8 @@ undocumented_unsafe_blocks = "deny"
 
 [features]
 default = []
-ffmpeg = ["dep:ffmpeg-sys-next", "dep:encode", "encode/ffmpeg", "dep:chrono", "dep:fs2", "dep:mixer", "dep:libc"]
-ndi = ["dep:libloading", "inputs/ndi"]
+ffmpeg = ["dep:ffmpeg-sys-next", "dep:encode", "encode/ffmpeg", "dep:chrono", "dep:fs2", "dep:mixer", "dep:libc", "dep:skmix_config"]
+ndi = ["dep:libloading", "inputs/ndi", "dep:skmix_config"]
 srt = ["ffmpeg", "dep:bindgen", "dep:pkg-config", "dep:socket2", "inputs/srt"]
 bench-live = ["ffmpeg", "ndi", "srt", "encode/gpl-codecs", "inputs/ffmpeg", "inputs/ndi", "mixer/gpu"]
 decklink = []
@@ -25,7 +25,7 @@ aja-ntv2 = []
 
 [dependencies]
 skmix_core.workspace = true
-skmix_config.workspace = true
+skmix_config = { workspace = true, optional = true }
 tracing.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
