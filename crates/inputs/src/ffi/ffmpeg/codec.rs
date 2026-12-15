@@ -1,0 +1,205 @@
+use std::{ffi::CStr, ptr};
+
+use skmix_core::MediaError;
+
+use super::{av, check, Frame, Packet, Time};
+
+type Pix = av::AVPixelFormat;
+type Device = av::AVHWDeviceType;
+
+#[cfg(windows)]
+const GPU: (Device, Pix) = (Device::AV_HWDEVICE_TYPE_D3D11VA, Pix::AV_PIX_FMT_D3D11);
+#[cfg(not(windows))]
+const GPU: (Device, Pix) = (Device::AV_HWDEVICE_TYPE_VAAPI, Pix::AV_PIX_FMT_VAAPI);
+
+extern "C" fn select_format(_: *mut av::AVCodecContext, mut formats: *const Pix) -> Pix {
+    let mut software = Pix::AV_PIX_FMT_NONE;
+    // SAFETY: libavcodec supplies a read-only list terminated by AV_PIX_FMT_NONE
+    // during the callback. No pointers escape and no mutable state is shared.
+    unsafe {
+        while *formats != Pix::AV_PIX_FMT_NONE {
+            if *formats == GPU.1 {
+                return GPU.1;
+            }
+            if matches!(
+                *formats,
+                Pix::AV_PIX_FMT_NV12 | Pix::AV_PIX_FMT_YUV420P | Pix::AV_PIX_FMT_YUVJ420P
+            ) {
+                software = *formats;
+            }
+            formats = formats.add(1);
+        }
+    }
+    software
+}
+
+pub(super) struct Codec {
+    ctx: *mut av::AVCodecContext,
+    pub index: i32,
+    pub base: Time,
+    pub rate: Time,
+    pub matrix: av::AVColorSpace,
+    pub range: av::AVColorRange,
+    pub gpu: bool,
+}
+
+impl Codec {
+    pub(super) fn open(stream: &av::AVStream, hw: bool) -> Result<Self, MediaError> {
+        // SAFETY: The stream borrows the live probed demuxer. FFmpeg owns and
+        // initializes its codec parameters until the next demuxer mutation.
+        let parameters = unsafe { &*stream.codecpar };
+        let id = parameters.codec_id;
+        // SAFETY: avcodec_get_name returns a static terminated name for this ID.
+        let name = unsafe { CStr::from_ptr(av::avcodec_get_name(id)) };
+        let supported = match parameters.codec_type {
+            av::AVMediaType::AVMEDIA_TYPE_VIDEO => id == av::AVCodecID::AV_CODEC_ID_H264,
+            av::AVMediaType::AVMEDIA_TYPE_AUDIO => {
+                id == av::AVCodecID::AV_CODEC_ID_AAC || name.to_bytes().starts_with(b"pcm_")
+            }
+            _ => false,
+        };
+        if !supported || stream.time_base.num <= 0 || stream.time_base.den <= 0 {
+            return Err(MediaError::UnsupportedFormat);
+        }
+        // SAFETY: Returns a static decoder descriptor, checked before use.
+        let decoder = unsafe { av::avcodec_find_decoder(id) };
+        if decoder.is_null() {
+            return Err(MediaError::UnsupportedFormat);
+        }
+        // SAFETY: Valid descriptor. The returned context is uniquely owned by Codec.
+        let ctx = unsafe { av::avcodec_alloc_context3(decoder) };
+        if ctx.is_null() {
+            return Err(MediaError::Fatal("could not allocate decoder".into()));
+        }
+        let codec = Self {
+            ctx,
+            index: stream.index,
+            base: stream.time_base,
+            rate: [stream.avg_frame_rate, stream.r_frame_rate]
+                .into_iter()
+                .find(|rate| rate.num > 0 && rate.den > 0)
+                .unwrap_or(Time { num: 25, den: 1 }),
+            matrix: parameters.color_space,
+            range: parameters.color_range,
+            gpu: hw,
+        };
+        // SAFETY: New context, live parameters. The copy owns all extradata.
+        // Device creation transfers one reference to ctx, freed even if open
+        // fails. Only native decoder workers call the stateless format selector.
+        let result = unsafe {
+            check(
+                av::avcodec_parameters_to_context(ctx, parameters),
+                "copy codec parameters",
+            )?;
+            (*ctx).pkt_timebase = stream.time_base;
+            (*ctx).thread_count = 2;
+            (*ctx).thread_type = av::FF_THREAD_SLICE;
+            if hw {
+                if av::av_hwdevice_ctx_create(
+                    &raw mut (*ctx).hw_device_ctx,
+                    GPU.0,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                ) < 0
+                {
+                    return Err(MediaError::DeviceUnavailable);
+                }
+                (*ctx).get_format = Some(select_format);
+            }
+            av::avcodec_open2(ctx, decoder, ptr::null_mut())
+        };
+        check(result, "open codec")?;
+        Ok(codec)
+    }
+
+    pub(super) fn sample_format(&self) -> av::AVSampleFormat {
+        // SAFETY: The initialized decoder remains live on this worker.
+        unsafe { (*self.ctx).sample_fmt }
+    }
+
+    pub(super) fn use_bitstream_rate(&mut self) {
+        // SAFETY: Called after receiving a frame, on the owning worker. The
+        // H.264 decoder has parsed the sequence header and its VUI timing.
+        let rate = unsafe { (*self.ctx).framerate };
+        if rate.num > 0 && rate.den > 0 {
+            self.rate = rate;
+        }
+    }
+
+    fn status(&self, rc: i32, operation: &str) -> Result<(), MediaError> {
+        if rc == av::AVERROR_INVALIDDATA {
+            return Err(MediaError::SignalLost);
+        }
+        if self.gpu && rc < 0 {
+            return Err(MediaError::DeviceUnavailable);
+        }
+        check(rc, operation)
+    }
+
+    pub(super) fn send(&mut self, packet: Option<&Packet>) -> Result<(), MediaError> {
+        let input = packet.map_or(ptr::null(), |p| p.0.cast_const());
+        // SAFETY: The current packet stays live until send returns. Null is
+        // the decoder drain request. The decoder takes any references it needs.
+        let rc = unsafe { av::avcodec_send_packet(self.ctx, input) };
+        self.status(rc, "send packet")
+    }
+
+    pub(super) fn receive(&mut self, frame: &mut Frame) -> Result<bool, MediaError> {
+        // SAFETY: This worker exclusively owns the decoder and output frame.
+        // receive_frame drops any previous frame reference before filling it.
+        let rc = unsafe { av::avcodec_receive_frame(self.ctx, frame.0) };
+        if rc == av::AVERROR(libc::EAGAIN) || rc == av::AVERROR_EOF {
+            return Ok(false);
+        }
+        self.status(rc, "receive frame")?;
+        Ok(true)
+    }
+
+    pub(super) fn flush(&mut self) {
+        // SAFETY: No outstanding send/receive call on this live decoder.
+        unsafe { av::avcodec_flush_buffers(self.ctx) };
+    }
+}
+
+impl Drop for Codec {
+    fn drop(&mut self) {
+        // SAFETY: Codec uniquely owns ctx and its optional hardware device.
+        unsafe { av::avcodec_free_context(&raw mut self.ctx) };
+    }
+}
+
+pub(super) fn hardware(frame: &Frame) -> bool {
+    frame.data().format == GPU.1 as i32
+}
+
+pub(super) fn download(source: &Frame, output: &mut Frame) -> Result<(), MediaError> {
+    // SAFETY: The input holds a decoded GPU surface. output is a distinct,
+    // exclusively owned AVFrame. FFmpeg allocates and owns the staging buffer.
+    let rc = unsafe {
+        av::av_frame_unref(output.0);
+        av::av_hwframe_transfer_data(output.0, source.0, 0)
+    };
+    if rc < 0 {
+        return Err(MediaError::DeviceUnavailable);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiates_only_offered_formats_and_falls_back_to_planar_video() {
+        let end = Pix::AV_PIX_FMT_NONE;
+        let sw = Pix::AV_PIX_FMT_YUV420P;
+        for (offered, expected) in [
+            ([sw, GPU.1, end], GPU.1),
+            ([sw, end, end], sw),
+            ([Pix::AV_PIX_FMT_RGB24, end, end], end),
+        ] {
+            assert_eq!(select_format(ptr::null_mut(), offered.as_ptr()), expected);
+        }
+    }
+}

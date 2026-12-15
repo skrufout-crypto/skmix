@@ -6,6 +6,17 @@
 *.bak
 /tmp_logs/
 
+# Input fixtures and captures stay on the test machine.
+*.mp4
+*.mkv
+*.h264
+*.264
+*.ts
+*.mpegts
+*.aac
+*.wav
+*.png
+
 # Sessions and secrets are local. Only the two generated samples are public.
 *.toml
 *.json

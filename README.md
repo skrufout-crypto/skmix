@@ -2,7 +2,7 @@
 
 [![Workspace CI](https://github.com/skrufout-crypto/skmix/actions/workflows/ci.yml/badge.svg)](https://github.com/skrufout-crypto/skmix/actions/workflows/ci.yml)
 
-SKMIX — Rust-проект для спортивных трансляций с четырьмя входами и прямым переключением программы. На Этапе 1 доступны создание, проверка и восстановление сессии, журналирование, медиаядро и синтетические испытания. CLI завершает работу после проверки. Захват, микшер, вывод и операторский экран пока не запускаются.
+SKMIX — Rust-проект для спортивных трансляций с четырьмя входами и прямым переключением программы. На Этапе 2 библиотека `inputs` выдаёт тестовую таблицу, PNG и, с флагом `ffmpeg`, циклический MP4 и потоки H.264. CLI создаёт, проверяет и восстанавливает сессии. Захват в CLI, микшер, вывод и операторский экран пока не запускаются.
 
 ## Быстрый старт
 
@@ -23,6 +23,7 @@ cargo run -p app -- --config session.toml --headless --log-dir logs --log-level 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 cargo test --workspace --no-default-features
+python scripts/check_inputs_ffi.py
 ```
 
 В тестах ядра есть два 15-секундных прогона часов и 15-секундная имитация четырёх входов. Локальные метрики создаются в `artifacts/debug/`. CI проверяет Windows и Ubuntu, а также совместимость с Rust 1.82. [Приёмочные тесты release и контракты ядра](docs/core_contracts.md) описывают точность, аллокации и бюджет памяти.
@@ -45,8 +46,9 @@ git hook run pre-commit
 - `core` экспортирует библиотеку `skmix_core`. В ней находятся идентификаторы, медиаформаты, часы, буферы и контракты потоков.
 - `config` экспортирует `skmix_config`. Схема TOML и JSON использует `ChannelId`, `FrameRate`, `OutputId` из ядра.
 - `app` связывает CLI, конфигурацию и журналирование. Флаги `ndi`, `srt`, `decklink`, `aja-ntv2` передаются в `inputs` и `outputs`, `capture` — в `inputs`, `gpl-codecs` — в `encode`.
-- `audio`, `mixer`, `ui` и адаптеры пока представлены каркасами. Все девять пакетов запрещают `unsafe`.
+- `inputs::from_config` строит канал по конфигурации сессии. [Установка FFmpeg и нагрузочные тесты](docs/build_ffmpeg.md) описывают обе сборки и проверку входов.
+- `audio`, `mixer`, `ui`, `encode` и `outputs` пока представлены каркасами.
 
-В `core`, `config`, `audio`, `mixer`, `ui` и `app` сохраняется безусловный `forbid(unsafe_code)`. Только при вводе FFI с Этапа 2 для `inputs`, `encode` и `outputs` предусмотрен переход на `deny(unsafe_code)` по умолчанию. Сначала потребуется согласовать наследование workspace.lints, так как родительский forbid нельзя ослабить внутри модуля. Локальное разрешение допускается только в проверенных подмодулях `ffi` с описанными инвариантами владения, времени жизни и потоков. Публичный API адаптеров остаётся безопасным.
+В `core`, `config`, `audio`, `mixer`, `ui` и `app` сохраняется безусловный `forbid(unsafe_code)`. В `inputs` действует `deny(unsafe_code)` с единственным разрешением для `src/ffi/ffmpeg`. CI проверяет расположение каждого блока и пояснения `// SAFETY:`. В `encode` и `outputs` остаётся `forbid` до появления собственных FFI-модулей. Публичный API адаптеров безопасен.
 
 [Схема сессии](docs/config_schema.md) · [Подготовка SDK и C ABI](docs/sdk_setup.md) · [1080p50](configs/default_sports_1080p50.toml) · [1080p60](configs/default_sports_1080p60.toml)
