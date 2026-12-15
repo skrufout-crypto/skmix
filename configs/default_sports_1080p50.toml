@@ -1,0 +1,169 @@
+# SKMIX  •  1080p50  •  BT.709  •  stereo 48 kHz
+# All outputs are disabled. Keep keys in a private copy outside this repository.
+# Replace the contents of ONE [inputs.source] table with ONE example below.
+#
+# Blackmagic DeckLink Duo 2 / Quad 2
+# kind = "DeckLink"
+# device_index = 0
+# duplex_mode = "Half"
+# pixel_format = "V210"
+#
+# AJA Corvid 44 / 88
+# kind = "AjaCorvid"
+# device_index = 0
+# sdi_channel = 1
+# multi_format = true
+# pixel_format = "Uyvy8"
+#
+# AJA U-TAP / USB capture
+# kind = "CaptureDevice"
+# device_name_or_id = "AJA U-TAP"
+# preferred_format = "AutoUncompressedFirst"
+# width = 1920
+# height = 1080
+# fps = 50
+#
+# NDI
+# kind = "Ndi"
+# source_name = "CAMERA-PC (CAM 1)"
+# allow_low_bandwidth = false
+#
+# SRT
+# kind = "Srt"
+# mode = "Caller"
+# address = "192.0.2.10"
+# port = 9000
+# latency_ms = 120
+
+schema_version = 1
+
+[project]
+fps = "Fps50"
+width = 1920
+height = 1080
+signal_lost_timeout_ms = 500
+
+[[inputs]]
+label = "Input 1"
+audio_channel_pair = 0
+
+[inputs.source]
+kind = "TestPattern"
+width = 1920
+height = 1080
+fps = 50
+tone_hz = 440
+
+[[inputs]]
+label = "Input 2"
+audio_channel_pair = 0
+
+[inputs.source]
+kind = "TestPattern"
+width = 1920
+height = 1080
+fps = 50
+tone_hz = 660
+
+[[inputs]]
+label = "Input 3"
+audio_channel_pair = 0
+
+[inputs.source]
+kind = "TestPattern"
+width = 1920
+height = 1080
+fps = 50
+tone_hz = 880
+
+[[inputs]]
+label = "Input 4"
+audio_channel_pair = 0
+
+[inputs.source]
+kind = "TestPattern"
+width = 1920
+height = 1080
+fps = 50
+tone_hz = 1000
+
+[audio]
+source = "AudioFollowVideo"
+gain_db = 0.0
+muted = false
+aac_bitrate_kbps = 256
+
+[encode]
+latency_preset = "MaxQuality"
+
+[encode.stream]
+backend = "X264"
+rate_control = "Cbr"
+bitrate_kbps = 12000
+max_bitrate_kbps = 12000
+vbv_buffer_kbps = 24000
+keyint_sec = 2
+bframes = 2
+lookahead_frames = 40
+preset = "medium"
+aq_mode = 2
+multipass = false
+
+[encode.recording_mode.Independent]
+backend = "X264"
+rate_control = "Cbr"
+bitrate_kbps = 25000
+max_bitrate_kbps = 25000
+vbv_buffer_kbps = 50000
+keyint_sec = 2
+bframes = 2
+lookahead_frames = 40
+preset = "medium"
+aq_mode = 2
+multipass = false
+
+[[outputs.rtmp]]
+enabled = false
+name = "RTMP 1"
+url = "rtmp://localhost/live"
+stream_key = ""
+rw_timeout_ms = 5000
+
+[[outputs.rtmp]]
+enabled = false
+name = "RTMP 2"
+url = "rtmps://localhost/live"
+stream_key = ""
+rw_timeout_ms = 5000
+
+[outputs.recording]
+enabled = false
+output_dir = "recordings"
+container = "Mkv"
+filename_template = "SKMIX_%Y%m%d_%H%M%S"
+min_free_space_mb = 500
+
+[outputs.srt]
+enabled = false
+mode = "Caller"
+address = "127.0.0.1"
+port = 9000
+latency_ms = 120
+
+[outputs.ndi]
+enabled = false
+sender_name = "SKMIX"
+
+[outputs.sdi]
+enabled = false
+
+[outputs.sdi.target]
+kind = "DeckLink"
+device_index = 0
+duplex_mode = "Half"
+pixel_format = "V210"
+preroll_frames = 3
+
+[outputs.hdmi]
+enabled = false
+monitor_index = 0

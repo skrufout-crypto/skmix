@@ -44,6 +44,8 @@ pub struct InputSender {
     audio_drops: Arc<AtomicU64>,
 }
 
+/// Stop the worker and release all senders at shutdown. A disconnected
+/// bounded FIFO can retain unread audio until both endpoints are dropped.
 #[derive(Debug)]
 pub struct InputReceiver {
     pub video: LatestFrameSlot<VideoFrame>,
@@ -181,11 +183,21 @@ mod tests {
         assert_eq!(rx.audio_drops(), 1);
         assert_eq!(rx.status(), InputStatus::SignalLost);
         assert_eq!(pool.stats().in_use, 1);
+        drop(rx.audio.try_recv().unwrap());
+        assert_eq!(pool.stats().in_use, 0);
         drop(rx);
         assert!(matches!(
             tx.try_push_audio(block()),
             Err(MediaError::Disconnected)
         ));
+        assert_eq!(pool.stats().in_use, 0);
+
+        // Shutdown with unread audio also returns every lease once both
+        // endpoints are released, independent of their destruction order.
+        let (tx, rx) = InputSender::new(1);
+        tx.try_push_audio(block()).unwrap();
+        drop(rx);
+        drop(tx);
         assert_eq!(pool.stats().in_use, 0);
     }
 }

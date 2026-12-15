@@ -8,15 +8,17 @@ publish.workspace = true
 [lib]
 name = "skmix_core"
 
+[lints]
+workspace = true
+
 [dependencies]
-bytemuck = { version = "1", features = ["derive"] }
-crossbeam-channel = "0.5"
-crossbeam-queue = "0.3"
-parking_lot = "0.12"
-serde = { version = "1", features = ["derive"] }
-# 1.3.4 requires Windows bindings with MSRV 1.85.
-spin_sleep = "=1.3.3"
-thiserror = "2"
+bytemuck.workspace = true
+crossbeam-channel.workspace = true
+crossbeam-queue.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+spin_sleep.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-stats_alloc = "0.1"
+stats_alloc.workspace = true

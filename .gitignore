@@ -1,3 +1,10 @@
 /target/
 /artifacts/
 /.local/
+/logs/
+*.tmp
+*.bak
+/tmp_*.toml
+/tmp_logs/
+/session.toml
+/session.json

@@ -1,0 +1,42 @@
+name: Workspace CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Rust and quality tools
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup default stable
+      - run: rustc -vV
+      - run: cargo fmt --all -- --check
+      - run: cargo build --locked --workspace --no-default-features
+      - run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+      - run: cargo test --locked --workspace --no-default-features -- --nocapture
+      - run: cargo run --locked -p app -- --validate-config configs/default_sports_1080p50.toml
+      - run: cargo run --locked -p app -- --validate-config configs/default_sports_1080p60.toml
+
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.82.0 --profile minimal
+      - run: cargo +1.82.0 check --locked --workspace --all-targets --no-default-features
