@@ -27,7 +27,6 @@ bench-live = ["ffmpeg", "ndi", "srt", "encode/gpl-codecs", "skmix_inputs/ffmpeg"
 decklink = ["dep:skmix_inputs", "skmix_inputs/decklink", "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel"]
 aja-ntv2 = ["dep:skmix_inputs", "skmix_inputs/aja-ntv2", "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel"]
 hdmi = [
-    "dep:skmix_inputs",
     "dep:wgpu", "dep:winit", "dep:cpal", "dep:pollster", "dep:crossbeam-queue", "mixer/gpu",
     "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel",
 ]
@@ -68,6 +67,7 @@ bindgen = { version = "0.72", default-features = false, features = ["runtime"], 
 pkg-config = { version = "0.3", optional = true }
 
 [dev-dependencies]
+skmix_inputs = { package = "inputs", path = "../inputs", default-features = false }
 bytemuck.workspace = true
 mixer = { path = "../mixer", default-features = false }
 tempfile.workspace = true
