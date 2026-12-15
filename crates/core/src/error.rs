@@ -16,7 +16,7 @@ pub enum MediaError {
         height: u32,
         pixel_format: PixelFormat,
     },
-    #[error("row alignment must be a nonzero power of two, got {0}")]
+    #[error("row alignment must be positive, got {0}")]
     InvalidAlignment(usize),
     #[error("source frame rate must be finite and positive")]
     InvalidSourceFps,

@@ -95,6 +95,8 @@ impl Default for AudioLevels {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PoolMetrics {
     pub inputs: [PoolStats; 4],
+    pub v210_inputs: [PoolStats; 4],
+    pub program_v210: PoolStats,
     pub program_nv12: PoolStats,
     pub program_uyvy: PoolStats,
     pub audio: PoolStats,

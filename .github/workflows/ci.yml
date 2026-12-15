@@ -20,6 +20,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Reject tracked private files and nonempty sample credentials
+        shell: bash
+        run: bash .githooks/pre-commit
       - name: Install Rust and quality tools
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable
@@ -28,6 +31,10 @@ jobs:
       - run: cargo build --locked --workspace --no-default-features
       - run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
       - run: cargo test --locked --workspace --no-default-features -- --nocapture
+      - name: Verify the allocation counter and clock on the virtual runner
+        env:
+          SKMIX_VIRTUAL_CI: "1"
+        run: cargo test --locked -p core --release --no-default-features --test zero_alloc --test clock_accuracy -- --nocapture
       - run: cargo run --locked -p app -- --validate-config configs/default_sports_1080p50.toml
       - run: cargo run --locked -p app -- --validate-config configs/default_sports_1080p60.toml
 

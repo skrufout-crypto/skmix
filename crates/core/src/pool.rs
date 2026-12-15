@@ -63,7 +63,8 @@ impl PoolInner {
     fn release(&self, buffer: Arc<PooledBuffer>) {
         self.in_use.0.fetch_sub(1, Relaxed);
         // The returned entry was removed from free before it could arrive here.
-        let _ = self.free.push(buffer);
+        let returned = self.free.push(buffer);
+        debug_assert!(returned.is_ok(), "duplicate return to pool");
     }
 
     fn reclaim(&self) {
@@ -76,9 +77,14 @@ impl PoolInner {
             if Arc::get_mut(&mut buffer).is_some() {
                 self.release(buffer);
             } else {
-                let _ = self.pending.push(buffer);
+                self.track_readers(buffer);
             }
         }
+    }
+
+    fn track_readers(&self, buffer: Arc<PooledBuffer>) {
+        let tracked = self.pending.push(buffer);
+        debug_assert!(tracked.is_ok(), "more than one anchor per buffer");
     }
 }
 
@@ -210,7 +216,7 @@ impl PooledBuffer {
     pub fn into_shared(mut self) -> Arc<Self> {
         if let Contents::Lease { pool, buffer } = &mut self.0 {
             if let Some(data) = buffer.take() {
-                let _ = pool.pending.push(Arc::clone(&data));
+                pool.track_readers(Arc::clone(&data));
                 return data;
             }
         }
@@ -243,15 +249,32 @@ impl PoolSpec {
         FramePool::new(self.name, self.capacity, self.buffer_size)
     }
 
+    /// Rounded storage only. Arc headers, queues and allocator overhead are separate.
+    ///
+    /// # Panics
+    /// Panics if the proposed pool would overflow the address space.
     #[must_use]
     pub const fn payload_bytes(self) -> usize {
-        self.capacity * self.buffer_size.div_ceil(BUFFER_ALIGNMENT) * BUFFER_ALIGNMENT
+        let Some(blocks) = self
+            .capacity
+            .checked_mul(self.buffer_size.div_ceil(BUFFER_ALIGNMENT))
+        else {
+            panic!("block count overflow")
+        };
+        let Some(bytes) = blocks.checked_mul(BUFFER_ALIGNMENT) else {
+            panic!("byte count overflow")
+        };
+        bytes
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct PoolPresets {
+    /// Four general-purpose capture rings, each sized for RGBA8.
     pub inputs: [PoolSpec; 4],
+    /// Dedicated SDI rings. A stalled output cannot exhaust an input pool.
+    pub v210_inputs: [PoolSpec; 4],
+    pub program_v210: PoolSpec,
     pub program_nv12: PoolSpec,
     pub program_uyvy: PoolSpec,
     pub audio: PoolSpec,
@@ -278,12 +301,23 @@ impl PoolPresets {
             .total_bytes
         };
         let buffer_size = size(PixelFormat::Rgba8).max(size(PixelFormat::V210));
+        let v210 = size(PixelFormat::V210);
         Self {
             inputs: ["input-0", "input-1", "input-2", "input-3"].map(|name| PoolSpec {
                 name,
                 capacity: 4,
                 buffer_size,
             }),
+            v210_inputs: ["v210-0", "v210-1", "v210-2", "v210-3"].map(|name| PoolSpec {
+                name,
+                capacity: 5,
+                buffer_size: v210,
+            }),
+            program_v210: PoolSpec {
+                name: "program-v210",
+                capacity: 4,
+                buffer_size: v210,
+            },
             program_nv12: PoolSpec {
                 name: "program-nv12",
                 capacity: 4,
@@ -302,16 +336,26 @@ impl PoolPresets {
         }
     }
 
+    /// Every independent ring, in the same order used for memory accounting.
+    pub fn specs(&self) -> impl Iterator<Item = PoolSpec> {
+        self.inputs.into_iter().chain(self.v210_inputs).chain([
+            self.program_v210,
+            self.program_nv12,
+            self.program_uyvy,
+            self.audio,
+        ])
+    }
+
+    /// Maximum static payload with every ring enabled simultaneously.
+    ///
+    /// # Panics
+    /// Panics for a custom set of pools that would overflow the address space.
     #[must_use]
     pub fn total_payload_bytes(&self) -> usize {
-        self.inputs
-            .iter()
-            .copied()
+        self.specs()
             .map(PoolSpec::payload_bytes)
-            .sum::<usize>()
-            + self.program_nv12.payload_bytes()
-            + self.program_uyvy.payload_bytes()
-            + self.audio.payload_bytes()
+            .try_fold(0, usize::checked_add)
+            .expect("preset size overflow")
     }
 }
 
@@ -381,6 +425,67 @@ mod tests {
         assert_eq!(preset.program_nv12.buffer_size, 3_317_760);
         assert_eq!(preset.program_uyvy.buffer_size, 4_147_200);
         assert_eq!(preset.audio.buffer_size, 15_360);
-        assert_eq!(preset.total_payload_bytes(), 163_553_280);
+        assert_eq!(preset.program_v210.buffer_size, 5_529_600);
+        assert_eq!(
+            preset
+                .v210_inputs
+                .iter()
+                .map(|spec| spec.capacity)
+                .sum::<usize>()
+                + preset.program_v210.capacity,
+            24
+        );
+        assert_eq!(preset.total_payload_bytes(), 296_263_680);
+    }
+
+    #[test]
+    fn shared_readers_and_legacy_arc_drop_return_the_last_slot() {
+        let pool = FramePool::new("one", 1, 257);
+        // Existing adapters can pass an ordinary Arc to VideoFrame::new.
+        // This path allocates a control block. into_shared() reuses one.
+        let old = Arc::new(pool.try_acquire().unwrap());
+        let reader = Arc::clone(&old);
+        drop(old);
+        assert!(pool.try_acquire().is_none());
+        drop(reader);
+        let lease = pool.try_acquire().unwrap();
+        let ptr = lease.as_slice().as_ptr();
+        let shared = lease.into_shared();
+        let consumer = Arc::clone(&shared);
+        drop(shared);
+        assert_eq!(pool.stats().in_use, 1);
+        std::thread::spawn(move || drop(consumer)).join().unwrap();
+        let next = pool.try_acquire().unwrap();
+        assert_eq!(ptr, next.as_slice().as_ptr());
+        drop(next);
+        assert_eq!(pool.stats().in_use, 0);
+    }
+
+    #[test]
+    fn concurrent_reclamation_preserves_ownership_and_capacity() {
+        let pool = FramePool::new("shared", 8, 1024);
+        std::thread::scope(|scope| {
+            for id in 0..4 {
+                let pool = &pool;
+                scope.spawn(move || {
+                    for _ in 0..2000 {
+                        let mut writer = pool.try_acquire().unwrap();
+                        writer.as_mut_slice().fill(id);
+                        let shared = writer.into_shared();
+                        std::thread::yield_now();
+                        assert!(shared.as_slice().iter().all(|byte| *byte == id));
+                    }
+                });
+            }
+        });
+        let stats = pool.stats();
+        assert_eq!(
+            (stats.in_use, stats.acquire_failures, stats.total_acquires),
+            (0, 0, 8000)
+        );
+        let all: Vec<_> = (0..stats.capacity)
+            .map(|_| pool.try_acquire().unwrap())
+            .collect();
+        assert_eq!(pool.stats().in_use, all.len());
     }
 }

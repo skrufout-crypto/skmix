@@ -148,16 +148,26 @@ pub struct PlaneLayout {
     pub total_bytes: usize,
 }
 
+// Both the hardware's 128-byte stride and the caller's row alignment apply.
+// Since 128 is a power of two, their GCD is the common power-of-two factor.
+fn v210_alignment(row_align: usize) -> Result<usize, MediaError> {
+    const NATIVE: usize = 128;
+    let gcd = 1 << row_align.trailing_zeros().min(NATIVE.trailing_zeros());
+    (row_align / gcd)
+        .checked_mul(NATIVE)
+        .ok_or(MediaError::SizeOverflow)
+}
+
 impl VideoFormat {
-    /// Compute the contiguous plane layout for a power-of-two row alignment.
-    /// Pass 1 for native packing or 256 for GPU uploads. V210 retains its
-    /// minimum 128-byte row granularity in both cases.
+    /// Compute the contiguous plane layout for any positive row alignment in bytes.
+    /// Pass 1 for native packing or 256 for GPU uploads. V210 uses the least
+    /// common multiple of the requested alignment and 128 bytes.
     ///
     /// # Errors
     /// Rejects empty images, odd YUV dimensions, invalid source rates,
-    /// unsupported alignments and sizes that cannot fit in a Rust byte slice.
+    /// zero alignment and sizes that cannot fit in a Rust byte slice.
     pub fn compute_layout(&self, row_align: usize) -> Result<PlaneLayout, MediaError> {
-        if !row_align.is_power_of_two() {
+        if row_align == 0 {
             return Err(MediaError::InvalidAlignment(row_align));
         }
         if self
@@ -181,7 +191,7 @@ impl VideoFormat {
             PixelFormat::Nv12 => (width, 1, row_align),
             PixelFormat::Uyvy422 | PixelFormat::Yuyv422 => (width, 2, row_align),
             PixelFormat::Bgra8 | PixelFormat::Rgba8 => (width, 4, row_align),
-            PixelFormat::V210 => (width.div_ceil(6), 16, row_align.max(128)),
+            PixelFormat::V210 => (width.div_ceil(6), 16, v210_alignment(row_align)?),
         };
         let stride = groups
             .checked_mul(group_bytes)
@@ -424,6 +434,50 @@ mod tests {
     }
 
     #[test]
+    fn arbitrary_alignment_uses_the_smallest_legal_stride_in_every_format() {
+        for (pixel_format, packed) in [
+            (PixelFormat::Nv12, 50),
+            (PixelFormat::Uyvy422, 100),
+            (PixelFormat::Yuyv422, 100),
+            (PixelFormat::Bgra8, 200),
+            (PixelFormat::Rgba8, 200),
+            (PixelFormat::V210, 144),
+        ] {
+            let format = video(pixel_format, 50, 6);
+            for alignment in [1, 3, 5, 24, 96, 128, 192, 256, 257] {
+                let layout = format.compute_layout(alignment).unwrap();
+                // Independent reference: walk multiples of the requested stride.
+                let stride = (alignment..)
+                    .step_by(alignment)
+                    .find(|&n| n >= packed && (pixel_format != PixelFormat::V210 || n % 128 == 0))
+                    .unwrap();
+                if pixel_format == PixelFormat::Nv12 {
+                    assert_eq!(layout.strides, [stride, stride, 0]);
+                    assert_eq!(layout.plane_offsets, [0, stride * 6, 0]);
+                    assert_eq!(layout.total_bytes, stride * 9);
+                } else {
+                    assert_eq!(layout.strides, [stride, 0, 0]);
+                    assert_eq!(layout.plane_offsets, [0; 3]);
+                    assert_eq!(layout.total_bytes, stride * 6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v210_alignment_checks_lcm_overflow_after_dividing_by_the_gcd() {
+        let format = video(PixelFormat::V210, 1920, 2);
+        assert_eq!(format.compute_layout(192).unwrap().strides[0], 5376);
+        // Multiplication before division would incorrectly overflow here.
+        let huge = usize::MAX / 128 + 1;
+        assert_eq!(format.compute_layout(huge).unwrap().total_bytes, huge * 2);
+        assert!(matches!(
+            format.compute_layout(huge + 1),
+            Err(MediaError::SizeOverflow)
+        ));
+    }
+
+    #[test]
     fn rejects_invalid_dimensions_alignment_and_overflow() {
         for pixel_format in [
             PixelFormat::Nv12,
@@ -438,12 +492,17 @@ mod tests {
                 ));
             }
         }
-        let odd = video(PixelFormat::Rgba8, 3, 5);
-        assert_eq!(odd.compute_layout(8).unwrap().total_bytes, 80);
-        for alignment in [0, 3, usize::MAX] {
+        for pixel_format in [PixelFormat::Bgra8, PixelFormat::Rgba8] {
+            let odd = video(pixel_format, 3, 5);
+            assert_eq!(odd.compute_layout(8).unwrap().total_bytes, 80);
+            assert_eq!(odd.compute_layout(3).unwrap().total_bytes, 60);
             assert!(matches!(
-                odd.compute_layout(alignment),
-                Err(MediaError::InvalidAlignment(_))
+                odd.compute_layout(0),
+                Err(MediaError::InvalidAlignment(0))
+            ));
+            assert!(matches!(
+                odd.compute_layout(usize::MAX),
+                Err(MediaError::SizeOverflow)
             ));
         }
         let largest_even = u32::MAX - 1;
@@ -553,5 +612,64 @@ mod tests {
             })
         ));
         assert_eq!(frame(stereo, 800).unwrap().num_samples_per_channel, 800);
+    }
+
+    #[test]
+    fn audio_frame_shares_interleaved_stereo_and_preserves_capture_metadata() {
+        let pool = FramePool::new("audio", 1, 16);
+        let mut writer = pool.try_acquire().unwrap();
+        let samples = [0.25_f32, -0.5, 0.75, -1.0];
+        for (bytes, sample) in writer.as_mut_slice().chunks_exact_mut(4).zip(samples) {
+            bytes.copy_from_slice(&sample.to_le_bytes());
+        }
+        let captured = Instant::now();
+        let frame = AudioFrame::new(
+            writer.into_shared(),
+            AudioFormat::STEREO_48K,
+            2,
+            Pts90k(3000),
+            captured,
+            2,
+        )
+        .unwrap();
+        let consumer = frame.clone();
+        assert!(Arc::ptr_eq(&frame.buffer, &consumer.buffer));
+        drop(frame);
+        assert_eq!(consumer.format, AudioFormat::STEREO_48K);
+        assert_eq!(consumer.pts, Pts90k(3000));
+        assert_eq!(consumer.capture_instant, captured);
+        assert_eq!(consumer.sequence, 2);
+        for (bytes, sample) in consumer.buffer.as_slice().chunks_exact(4).zip(samples) {
+            assert_eq!(bytes, sample.to_le_bytes());
+        }
+        drop(consumer);
+        assert_eq!(pool.stats().in_use, 0);
+    }
+
+    #[test]
+    fn encoded_packet_fanout_shares_payload_and_retains_independent_pts_dts() {
+        for (kind, dts, duration, keyframe) in [
+            (StreamKind::VideoH264, Pts90k(-3000), 1500, true),
+            (StreamKind::AudioAac, Pts90k(0), 1920, false),
+        ] {
+            let packet = EncodedPacket {
+                kind,
+                data: Arc::new(vec![1, 2, 3]),
+                pts: Pts90k(0),
+                dts,
+                duration_90k: duration,
+                is_keyframe: keyframe,
+                sequence: 17,
+            };
+            let copy = packet.clone();
+            assert!(Arc::ptr_eq(&packet.data, &copy.data));
+            drop(packet);
+            assert_eq!(copy.kind, kind);
+            assert_eq!(copy.data.as_slice(), [1, 2, 3]);
+            assert_eq!((copy.pts, copy.dts), (Pts90k(0), dts));
+            assert_eq!(copy.duration_90k, duration);
+            assert_eq!(copy.is_keyframe, keyframe);
+            assert_eq!(copy.sequence, 17);
+        }
     }
 }

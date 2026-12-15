@@ -155,10 +155,11 @@ impl<S: SleepStrategy> MasterClock<S> {
     }
 
     fn deadline(&self, index: u64) -> Instant {
-        let fps = u64::from(self.stats.fps.fps_num());
-        let ns = u128::from(index) * NS_PER_SEC / u128::from(fps);
+        let fps = u128::from(self.stats.fps.fps_num());
+        let ns = u128::from(index) * NS_PER_SEC / fps;
+        let seconds = u64::try_from(ns / NS_PER_SEC).expect("seconds cannot exceed frame index");
         let fraction = u32::try_from(ns % NS_PER_SEC).expect("subsecond nanoseconds fit u32");
-        self.epoch + Duration::new(index / fps, fraction)
+        self.epoch + Duration::new(seconds, fraction)
     }
 
     // Invert the floored grid, including exact fractional-frame boundaries.
@@ -249,29 +250,34 @@ mod tests {
     }
 
     #[test]
-    fn virtual_million_frames_has_zero_pts_audio_and_deadline_drift() {
-        const FRAMES: u64 = 1_000_000;
+    fn repeated_overruns_keep_the_original_epoch_even_beyond_u64_products() {
+        // Even at 25p, the product index * 1_000_000_000 no longer fits u64.
+        const STALL: Duration = Duration::from_secs(800_000_000);
         for rate in FrameRate::ALL {
             let mut clock = MasterClock::with_strategy(rate, VirtualClock::new());
             let fps = u64::from(rate.fps_num());
-            let epoch = clock.strategy_mut().now();
-            let mut samples = 0_u64;
-            let mut pts = 0_i64;
-            for index in 0..FRAMES {
-                let tick = clock.tick();
-                assert_eq!(tick.frame_index, index);
-                assert_eq!(tick.pts, Pts90k(pts));
-                assert_eq!(tick.target_instant, tick.actual_instant);
-                let ns = tick.actual_instant.duration_since(epoch).as_nanos();
-                assert_eq!(ns, u128::from(index * 1_000_000_000 / fps));
-                samples += u64::try_from(rate.samples_per_frame_48k()).unwrap();
-                pts += rate.pts_increment_90khz();
-            }
-            assert_eq!(samples * fps, FRAMES * 48_000);
-            assert_eq!(u64::try_from(pts).unwrap() * fps, FRAMES * 90_000);
-            assert_eq!(clock.stats().missed_ticks, 0);
-            assert_eq!(clock.stats().ticks, FRAMES);
-            println!("{fps}p: frames={FRAMES}, pts={pts}, samples={samples}, drift=0/0");
+            let epoch = clock.tick().target_instant;
+            clock.strategy_mut().advance(STALL);
+            let late = clock.tick();
+            let index = STALL.as_secs() * fps;
+            assert_eq!(late.frame_index, index);
+            assert_eq!(late.target_instant, epoch + STALL);
+            assert_eq!(late.missed_ticks, index - 1);
+            assert_eq!(late.pts, Pts90k(72_000_000_000_000));
+
+            clock.strategy_mut().advance(Duration::from_secs(1));
+            let later = clock.tick();
+            assert_eq!(later.missed_ticks, fps - 1);
+            assert_eq!(later.frame_index, index + fps);
+            assert_eq!(clock.stats().missed_ticks, index + fps - 2);
+            let next = clock.tick();
+            assert_eq!(next.missed_ticks, 0);
+            assert_eq!(next.lateness_ns(), 0);
+            assert_eq!(next.frame_index, index + fps + 1);
+            assert_eq!(
+                next.actual_instant.duration_since(later.actual_instant),
+                Duration::from_nanos(rate.frame_duration_ns())
+            );
         }
     }
 }

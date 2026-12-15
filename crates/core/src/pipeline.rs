@@ -234,6 +234,61 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_reads_account_for_every_frame_without_reordering() {
+        const COUNT: u64 = 10_000;
+        let reader = LatestFrameSlot::new();
+        let writer = reader.clone();
+        let producer = std::thread::spawn(move || {
+            for sequence in 1..=COUNT {
+                writer.push(sequence);
+            }
+        });
+        let mut last = 0;
+        let mut read = || {
+            let (frame, stats) = reader.take_with_stats();
+            if let Some(sequence) = frame {
+                assert!(sequence > last);
+                assert_eq!(sequence, stats.pushed);
+                last = sequence;
+            }
+            assert_eq!(stats.consumed + stats.overwritten_drops, stats.pushed);
+        };
+        while !producer.is_finished() {
+            read();
+            std::thread::yield_now();
+        }
+        producer.join().unwrap();
+        read();
+        assert_eq!(last, COUNT);
+        assert_eq!(reader.stats().pushed, COUNT);
+    }
+
+    #[test]
+    fn stalled_rtmp_cannot_back_up_recorder_srt_or_second_rtmp() {
+        let stalled = BoundedPacketQueue::new(2);
+        let active = [1, 4, 8].map(BoundedPacketQueue::new);
+        for sequence in 0..64 {
+            let packet = Arc::new(sequence);
+            assert_eq!(stalled.try_push(Arc::clone(&packet)).is_ok(), sequence < 2);
+            for output in &active {
+                output.try_push(Arc::clone(&packet)).unwrap();
+                if output.len() == output.capacity() {
+                    for expected in sequence + 1 - output.capacity()..=sequence {
+                        assert_eq!(output.try_pop().as_deref(), Some(&expected));
+                    }
+                }
+            }
+        }
+        for output in active {
+            assert_eq!(output.len(), 0);
+            assert_eq!(output.dropped_count(), 0);
+        }
+        assert_eq!(stalled.dropped_count(), 62);
+        assert_eq!(stalled.try_pop().as_deref(), Some(&0));
+        assert_eq!(stalled.try_pop().as_deref(), Some(&1));
+    }
+
+    #[test]
     fn full_output_rejects_new_packet_without_disturbing_other_outputs() {
         #[derive(Debug, PartialEq)]
         struct Packet(u8);

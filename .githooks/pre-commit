@@ -1,0 +1,21 @@
+#!/bin/sh
+# Inspect the index, including ignored files added with git add --force.
+# Never print config lines, even when rejecting them.
+set -eu
+blocked=$(git -c core.ignoreCase=true ls-files --cached --ignored --exclude-per-directory=.gitignore)
+if [ -n "$blocked" ]; then
+    echo "SKMIX: ignored local files are staged or tracked. Remove them from the index." >&2
+    printf '%s\n' "$blocked" >&2
+    exit 1
+fi
+
+for profile in configs/default_sports_1080p50.toml configs/default_sports_1080p60.toml; do
+    # Reject all changes to secret fields other than the two canonical empty keys.
+    sample=$(git show ":$profile")
+    printf '%s\n' "$sample" | awk '
+        /^[[:space:]]*#/ { next }
+        /^stream_key = ""$/ { keys++; next }
+        /stream_key|passphrase|\\u[0-9A-Fa-f]|\\U[0-9A-Fa-f]/ { bad=1 }
+        END { exit (bad || keys != 2) }
+    ' || { echo "SKMIX: sample credentials must be empty ($profile)." >&2; exit 1; }
+done
