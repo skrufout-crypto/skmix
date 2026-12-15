@@ -2,6 +2,33 @@ use super::*;
 use skmix_config::AppConfig;
 
 #[test]
+fn shared_recording_keeps_late_b_frames_and_the_nearest_audio_boundary() {
+    let mut tail = RecordBoundary::default();
+    let packet = |kind, pts, dts, duration_90k| EncodedPacket {
+        kind,
+        data: Arc::default(),
+        pts: skmix_core::Pts90k(pts),
+        dts: skmix_core::Pts90k(dts),
+        duration_90k,
+        is_keyframe: false,
+        sequence: 0,
+    };
+    let video = |pts, dts| packet(StreamKind::VideoH264, pts, dts, 1500);
+    let audio = |pts| packet(StreamKind::AudioAac, pts, pts, 1920);
+    assert!(tail.accept(&video(0, -3000)));
+    assert!(tail.accept(&video(4500, -1500)));
+    tail.closing = true;
+    assert!(tail.accept(&video(1500, 0)));
+    assert!(tail.accept(&video(3000, 1500)));
+    assert!(!tail.accept(&video(9000, 3000)));
+    assert!(tail.accept(&audio(3840)));
+    assert!(!tail.accept(&audio(5760)));
+    assert!(!tail.done);
+    assert!(!tail.accept(&video(6000, 6000)));
+    assert!(tail.done);
+}
+
+#[test]
 fn expired_drain_revokes_routes_and_quarantines_the_worker() {
     let pipe = EncodePipeline::new(&AppConfig::default().encode, FrameRate::Fps60, 192).unwrap();
     let lane = &pipe.handle.lanes[0];

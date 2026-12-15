@@ -282,6 +282,13 @@ impl Muxer {
         options.set(c"rw_timeout", &micros)?;
         if config.url.starts_with("rtmps://") {
             options.set(c"tls_verify", c"1")?;
+            if let Some(bundle) = std::env::var_os("SKMIX_RTMPS_CA_FILE") {
+                let path = bundle
+                    .to_str()
+                    .and_then(|s| CString::new(s).ok())
+                    .ok_or_else(|| MediaError::InvalidConfig("invalid RTMPS CA path".into()))?;
+                options.set(c"ca_file", &path)?;
+            }
         }
         options.set(c"tcp_nodelay", c"1")?;
         options.set(c"protocol_whitelist", c"rtmp,rtmps,tcp,tls")?;

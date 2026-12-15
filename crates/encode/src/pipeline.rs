@@ -4,7 +4,9 @@ use crate::{AudioEncoder, CodecConfig, PacketQueue, VideoEncoder};
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use parking_lot::{Mutex, RwLock};
 use skmix_config::{EncodeConfig, RecordingMode, VideoBackend, VideoEncodeProfile};
-use skmix_core::{AudioFrame, EncodedPacket, FrameRate, MediaError, OutputId, VideoFrame};
+use skmix_core::{
+    AudioFrame, EncodedPacket, FrameRate, MediaError, OutputId, StreamKind, VideoFrame,
+};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -56,10 +58,40 @@ enum Work {
     Audio(AudioFrame),
 }
 
+/// When the shared recorder leaves, a reference picture may already be on
+/// disk while preceding B pictures are still in the encoder. Freeze the last
+/// presentation boundary and keep routing just the missing tail to this file.
+#[derive(Default)]
+struct RecordBoundary {
+    end: Option<i64>,
+    closing: bool,
+    done: bool,
+}
+
+impl RecordBoundary {
+    fn accept(&mut self, packet: &EncodedPacket) -> bool {
+        if self.closing {
+            let Some(end) = self.end else { return false };
+            if packet.kind == StreamKind::VideoH264 {
+                // Audio through this DTS has already been dispatched by Meter.
+                self.done |= packet.dts.0 >= end;
+                return packet.pts.0 < end;
+            }
+            return packet.pts.0.saturating_add(packet.duration_90k / 2) < end;
+        }
+        if packet.kind == StreamKind::VideoH264 {
+            let next = packet.pts.0.saturating_add(packet.duration_90k);
+            self.end = Some(self.end.map_or(next, |old| old.max(next)));
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 struct Lane {
     tx: RwLock<Option<Sender<Work>>>,
     outputs: RwLock<Routes>,
+    boundary: Mutex<RecordBoundary>,
     meter: Mutex<EncoderStats>,
     key: AtomicBool,
     lost_v: AtomicU64,
@@ -85,7 +117,11 @@ impl Lane {
 
     fn emit(&self, packet: EncodedPacket) {
         let packet = Arc::new(packet);
-        for queue in self.outputs.read().iter().flatten() {
+        for (index, route) in self.outputs.read().iter().enumerate() {
+            let Some(queue) = route else { continue };
+            if index == OutputId::Recorder.index() && !self.boundary.lock().accept(&packet) {
+                continue;
+            }
             // The individual queue records overflow. Never retry a failed
             // write here: a slow receiver must not inhibit another receiver.
             let _ = queue.try_push(packet.clone());
@@ -269,6 +305,9 @@ impl EncodePipeline {
             *slot = Some(worker);
             (config, Some(tx))
         };
+        if id == OutputId::Recorder {
+            *lane.boundary.lock() = RecordBoundary::default();
+        }
         lane.outputs.write()[id.index()] = Some(queue);
         lane.key.store(true, Ordering::Release);
         // Publish the worker only after its first destination is installed.
@@ -291,6 +330,21 @@ impl EncodePipeline {
             return Ok(());
         }
         if routes.iter().flatten().count() > 1 {
+            if id == OutputId::Recorder
+                && !ctrl.workers[index].as_ref().is_some_and(|w| w.failed(lane))
+            {
+                let mut tail = lane.boundary.lock();
+                tail.closing = true;
+                tail.done = tail.end.is_none();
+                drop(tail);
+                drop(routes);
+                // The caller is the control thread. Neither the mixer nor
+                // the stream worker waits here or needs the control mutex.
+                while !lane.boundary.lock().done && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                routes = lane.outputs.write();
+            }
             routes[id.index()] = None;
             return Ok(());
         }

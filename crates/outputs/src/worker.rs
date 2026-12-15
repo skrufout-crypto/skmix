@@ -154,7 +154,12 @@ impl IdGate {
             self.start = Some((packet.pts.0, packet.dts.0));
         }
         let (first, origin) = self.start?;
-        (video || packet.pts.0 >= first).then_some(origin)
+        // Pick the nearest AAC boundary after the IDR in decode order.
+        // Never introduce a negative DTS when there is no B-frame offset.
+        (video
+            || (packet.dts.0 >= origin
+                && packet.pts.0.saturating_add(packet.duration_90k / 2) >= first))
+            .then_some(origin)
     }
 }
 
@@ -569,8 +574,13 @@ mod tests {
         packet.data = Arc::new(vec![0, 0, 1, 0x65]);
         assert_eq!(gate.accept(&packet), Some(87_000));
         packet.kind = StreamKind::AudioAac;
-        packet.pts = Pts90k(89_999);
+        packet.pts = Pts90k(88_000);
+        packet.dts = packet.pts;
+        packet.duration_90k = 1920;
         assert_eq!(gate.accept(&packet), None);
+        packet.pts = Pts90k(89_999);
+        packet.dts = packet.pts;
+        assert_eq!(gate.accept(&packet), Some(87_000));
         packet.pts = Pts90k(90_000);
         assert_eq!(gate.accept(&packet), Some(87_000));
     }
