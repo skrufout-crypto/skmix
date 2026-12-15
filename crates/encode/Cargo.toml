@@ -5,9 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
 
 [features]
 default = []
-gpl-codecs = []
+ffmpeg = ["dep:ffmpeg-sys-next", "dep:libc"]
+gpl-codecs = ["ffmpeg"]
+
+[dependencies]
+skmix_core.workspace = true
+skmix_config.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+libc = { workspace = true, optional = true }
+ffmpeg-sys-next = { workspace = true, optional = true }

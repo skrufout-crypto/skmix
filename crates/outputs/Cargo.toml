@@ -5,12 +5,48 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
 
 [features]
 default = []
-ndi = []
-srt = []
+ffmpeg = ["dep:ffmpeg-sys-next", "dep:encode", "encode/ffmpeg", "dep:chrono", "dep:fs2", "dep:mixer", "dep:libc"]
+ndi = ["dep:libloading", "inputs/ndi"]
+srt = ["ffmpeg", "dep:bindgen", "dep:pkg-config", "dep:socket2", "inputs/srt"]
+bench-live = ["ffmpeg", "ndi", "srt", "encode/gpl-codecs", "inputs/ffmpeg", "inputs/ndi", "mixer/gpu"]
 decklink = []
 aja-ntv2 = []
+
+[dependencies]
+skmix_core.workspace = true
+skmix_config.workspace = true
+tracing.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+encode = { workspace = true, optional = true }
+mixer = { path = "../mixer", default-features = false, optional = true }
+ffmpeg-sys-next = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+fs2 = { version = "0.4", optional = true }
+libloading = { version = "0.8", optional = true }
+socket2 = { version = "0.5", optional = true }
+
+[build-dependencies]
+bindgen = { version = "0.72", default-features = false, features = ["runtime"], optional = true }
+pkg-config = { version = "0.3", optional = true }
+
+[dev-dependencies]
+bytemuck.workspace = true
+inputs.workspace = true
+mixer = { path = "../mixer", default-features = false }
+image.workspace = true
+tempfile.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true

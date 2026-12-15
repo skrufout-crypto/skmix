@@ -2,7 +2,7 @@
 
 [![Workspace CI](https://github.com/skrufout-crypto/skmix/actions/workflows/ci.yml/badge.svg)](https://github.com/skrufout-crypto/skmix/actions/workflows/ci.yml)
 
-SKMIX — Rust-проект для спортивных трансляций с четырьмя входами и прямым переключением программы. На Этапе 5 [микшер и стереотракт](docs/color_and_audio_pipeline.md) формируют Program 1080p и звук 48 кГц на общей шкале времени. CLI создаёт, проверяет и восстанавливает сессии. Захват и микшер запускаются через API библиотек и интеграционные тесты. Кодирование, выходы и операторский экран запланированы на следующие этапы.
+SKMIX — Rust-проект для спортивных трансляций с четырьмя входами и прямым переключением программы. [Микшер и стереотракт](docs/color_and_audio_pipeline.md) формируют Program 1080p и звук 48 кГц на общей шкале времени. [Кодирование и выходы](docs/encoding_quality.md) поддерживают два независимых RTMP/RTMPS, запись MKV или фрагментированного MP4, SRT и NDI. Для запуска медиатракта используйте библиотечный API или интеграционный стенд. CLI создаёт, проверяет и восстанавливает сессии.
 
 | Флаг пакета `inputs` | Источники | Подготовка |
 |---|---|---|
@@ -80,8 +80,8 @@ git hook run pre-commit
 - `app` связывает CLI, конфигурацию и журналирование. Флаги `ndi`, `srt`, `decklink`, `aja-ntv2` передаются в `inputs` и `outputs`, `capture` — в `inputs`, `gpl-codecs` — в `encode`.
 - `inputs::from_channel_config` создаёт вход из полной конфигурации канала, включая `audio_channel_pair`. Для `inputs::from_config` достаточно конфигурации источника, стереопара по умолчанию — 0.
 - `mixer` использует DX12 или Vulkan через wgpu. Без флага `gpu` работает CPU-бэкенд. `audio` поддерживает AFV и внешний вход через `cpal`. Для сборки с `cpal` в Ubuntu установите `libasound2-dev` и `pkg-config`.
-- `ui`, `encode` и `outputs` пока представлены каркасами.
+- `encode` формирует H.264 + AAC. `outputs::live::Broadcast` управляет выходами и возвращает `ProgramSink` для микшера. Операторский экран `ui` запланирован на Этап 8.
 
-В `core`, `config`, `audio`, `mixer`, `ui` и `app` сохраняется безусловный `forbid(unsafe_code)`. В `inputs` действует `deny(unsafe_code)` с локальными разрешениями в `src/ffi/ffmpeg`, `src/ffi/ndi`, `src/ffi/srt`, `src/ffi/decklink`, `src/ffi/aja`, `src/capture/media_foundation` и `src/capture/v4l2`. CI проверяет расположение блоков и пояснения `// SAFETY:`. В `encode` и `outputs` остаётся `forbid` до появления собственных FFI-модулей. Публичный API адаптеров безопасен.
+В `core`, `config`, `audio`, `mixer`, `ui` и `app` сохраняется безусловный `forbid(unsafe_code)`. В `inputs` действует `deny(unsafe_code)` с локальными разрешениями в `src/ffi/ffmpeg`, `src/ffi/ndi`, `src/ffi/srt`, `src/ffi/decklink`, `src/ffi/aja`, `src/capture/media_foundation` и `src/capture/v4l2`. CI проверяет расположение блоков и пояснения `// SAFETY:`. В `encode` разрешение ограничено `src/ffi/ffmpeg`, в `outputs` оно действует в `src/ffi/ffmpeg`, `src/ffi/srt` и `src/ffi/ndi`. Публичный API адаптеров безопасен.
 
 [Схема сессии](docs/config_schema.md) · [Подготовка SDK и C ABI](docs/sdk_setup.md) · [1080p50](configs/default_sports_1080p50.toml) · [1080p60](configs/default_sports_1080p60.toml)

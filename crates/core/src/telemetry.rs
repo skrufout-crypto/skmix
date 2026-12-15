@@ -76,6 +76,36 @@ pub struct OutputMetrics {
     pub reconnects: u64,
 }
 
+/// Processing times exclude muxers and socket operations. The two lanes are
+/// the shared live encoder and the optional independent recording encoder.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EncodeMetrics {
+    pub backend: Option<&'static str>,
+    pub audio_codec: Option<&'static str>,
+    pub avg_ms: f64,
+    pub p99_ms: f64,
+    pub bitrate_kbps: u64,
+    pub dropped_video: u64,
+    pub dropped_audio: u64,
+    pub clipped_samples: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordingMetrics {
+    pub path: Option<std::path::PathBuf>,
+    pub duration_ms: u64,
+    pub bytes: u64,
+    pub free_bytes: u64,
+    pub low_space: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TransportMetrics {
+    pub rtt_ms: f64,
+    pub loss_pct: f64,
+    pub mbps: f64,
+}
+
 /// Both arrays are ordered left, right. Negative infinity represents silence.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioLevels {
@@ -121,6 +151,9 @@ pub struct MixerMetrics {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TelemetrySnapshot {
+    pub encoders: [EncodeMetrics; 2],
+    pub recording: RecordingMetrics,
+    pub srt: TransportMetrics,
     pub mixer: MixerMetrics,
     pub program: ChannelId,
     pub clock: ClockStats,
@@ -136,6 +169,9 @@ impl TelemetrySnapshot {
     #[must_use]
     pub fn new(program: ChannelId, fps: FrameRate) -> Self {
         Self {
+            encoders: [EncodeMetrics::default(); 2],
+            recording: RecordingMetrics::default(),
+            srt: TransportMetrics::default(),
             mixer: MixerMetrics::default(),
             program,
             clock: ClockStats::new(fps),

@@ -5,8 +5,8 @@ use std::net::Ipv6Addr;
 use thiserror::Error;
 
 use crate::{
-    AppConfig, AudioSource, ChannelId, InputSourceConfig, RecordingMode, SdiOutputTarget,
-    SecretString, SrtMode, VideoEncodeProfile, SCHEMA_VERSION,
+    AppConfig, AudioSource, ChannelId, InputSourceConfig, RateControl, RecordingMode,
+    SdiOutputTarget, SecretString, SrtMode, VideoBackend, VideoEncodeProfile, SCHEMA_VERSION,
 };
 
 /// A zero-based field path and a diagnostic that never echoes user data.
@@ -129,11 +129,25 @@ impl<'a> Checks<'a> {
         }
         if let Some(crf) = profile.crf {
             self.require(
-                crf.is_finite(),
+                (0.0..=51.0).contains(&crf)
+                    && (profile.rate_control != RateControl::Cqp || crf.fract() == 0.0),
                 format!("{path}.crf"),
-                "expected a finite value",
+                "expected 0..51 and an integer for CQP",
             );
         }
+        self.range(format!("{path}.aq_mode"), profile.aq_mode, 0, 3);
+        self.require(
+            !matches!(
+                (profile.backend, profile.rate_control),
+                (VideoBackend::Qsv, RateControl::Cqp)
+                    | (
+                        VideoBackend::Nvenc | VideoBackend::Qsv | VideoBackend::Amf,
+                        RateControl::Crf
+                    )
+            ),
+            format!("{path}.rate_control"),
+            "rate control unsupported by selected backend",
+        );
         self.range(format!("{path}.keyint_sec"), profile.keyint_sec, 1, 10);
         self.range(format!("{path}.bframes"), profile.bframes, 0, 4);
         self.range(

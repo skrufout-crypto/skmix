@@ -15,7 +15,7 @@ srt = ["inputs/srt", "outputs/srt"]
 decklink = ["inputs/decklink", "outputs/decklink"]
 aja-ntv2 = ["inputs/aja-ntv2", "outputs/aja-ntv2"]
 capture = ["inputs/capture"]
-ffmpeg = ["inputs/ffmpeg"]
+ffmpeg = ["inputs/ffmpeg", "encode/ffmpeg", "outputs/ffmpeg"]
 gpl-codecs = ["encode/gpl-codecs"]
 
 [dependencies]

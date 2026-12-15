@@ -176,7 +176,7 @@ pub enum AudioSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "WireEncode")]
 pub struct EncodeConfig {
     pub latency_preset: LatencyPreset,
     pub stream: VideoEncodeProfile,
@@ -203,6 +203,7 @@ pub enum RateControl {
     Cbr,
     Vbr,
     Crf,
+    Cqp,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -213,6 +214,8 @@ pub struct VideoEncodeProfile {
     pub bitrate_kbps: u32,
     pub max_bitrate_kbps: Option<u32>,
     pub vbv_buffer_kbps: Option<u32>,
+    /// CRF, or the constant quantizer when using CQP.
+    #[serde(alias = "qp")]
     pub crf: Option<f32>,
     pub keyint_sec: u32,
     pub bframes: u8,
@@ -226,6 +229,88 @@ pub struct VideoEncodeProfile {
 pub enum RecordingMode {
     SameAsStream,
     Independent(VideoEncodeProfile),
+}
+
+// Keep the public concrete profile and existing serialized files stable.
+// Only omitted fields inherit latency defaults. An explicit zero or false
+// must survive a round trip, including the independent recording profile.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireEncode {
+    latency_preset: LatencyPreset,
+    stream: WireProfile,
+    recording_mode: WireRecording,
+}
+
+#[derive(Deserialize)]
+enum WireRecording {
+    SameAsStream,
+    Independent(WireProfile),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireProfile {
+    backend: VideoBackend,
+    rate_control: RateControl,
+    bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    vbv_buffer_kbps: Option<u32>,
+    #[serde(alias = "qp")]
+    crf: Option<f32>,
+    keyint_sec: u32,
+    bframes: Option<u8>,
+    lookahead_frames: Option<u16>,
+    preset: Option<String>,
+    aq_mode: Option<u8>,
+    multipass: Option<bool>,
+}
+
+impl WireProfile {
+    fn resolve(self, latency: LatencyPreset) -> VideoEncodeProfile {
+        let (bframes, lookahead, aq, level) = match latency {
+            LatencyPreset::Low => (0, 0, 0, 0),
+            LatencyPreset::Balanced => (2, 15, 2, 1),
+            LatencyPreset::MaxQuality => (3, 32, 3, 2),
+        };
+        let presets = match self.backend {
+            VideoBackend::Nvenc => ["p4", "p5", "p7"],
+            VideoBackend::X264 | VideoBackend::Qsv => ["veryfast", "fast", "medium"],
+            VideoBackend::Amf => ["speed", "balanced", "quality"],
+        };
+        VideoEncodeProfile {
+            backend: self.backend,
+            rate_control: self.rate_control,
+            bitrate_kbps: self.bitrate_kbps,
+            max_bitrate_kbps: self.max_bitrate_kbps,
+            vbv_buffer_kbps: self.vbv_buffer_kbps,
+            crf: self.crf,
+            keyint_sec: self.keyint_sec,
+            bframes: self.bframes.unwrap_or(bframes),
+            lookahead_frames: self.lookahead_frames.unwrap_or(lookahead),
+            preset: self.preset.unwrap_or_else(|| presets[level].into()),
+            aq_mode: self.aq_mode.unwrap_or(aq),
+            multipass: self
+                .multipass
+                .unwrap_or(level == 2 && self.backend == VideoBackend::Nvenc),
+        }
+    }
+}
+
+impl From<WireEncode> for EncodeConfig {
+    fn from(raw: WireEncode) -> Self {
+        let latency_preset = raw.latency_preset;
+        Self {
+            latency_preset,
+            stream: raw.stream.resolve(latency_preset),
+            recording_mode: match raw.recording_mode {
+                WireRecording::SameAsStream => RecordingMode::SameAsStream,
+                WireRecording::Independent(p) => {
+                    RecordingMode::Independent(p.resolve(latency_preset))
+                }
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,10 +472,10 @@ fn sports_profile(bitrate_kbps: u32) -> VideoEncodeProfile {
         vbv_buffer_kbps: Some(2 * bitrate_kbps),
         crf: None,
         keyint_sec: 2,
-        bframes: 2,
-        lookahead_frames: 40,
+        bframes: 3,
+        lookahead_frames: 32,
         preset: "medium".into(),
-        aq_mode: 2,
+        aq_mode: 3,
         multipass: false,
     }
 }

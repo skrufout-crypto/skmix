@@ -13,6 +13,11 @@
 *.264
 *.ts
 *.mpegts
+*.flv
+*.nv12
+*.yuv
+*.pcm
+*.m4s
 *.aac
 *.wav
 *.png

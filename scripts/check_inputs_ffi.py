@@ -17,13 +17,16 @@ GUARDS = {
     for name in ("core", "config", "audio", "mixer", "ui")
 }
 GUARDS["crates/app/src/main.rs"] = "forbid"
-GUARDS["crates/inputs/src/lib.rs"] = "deny"
+for adapter in ("inputs", "encode", "outputs"):
+    GUARDS[f"crates/{adapter}/src/lib.rs"] = "deny"
 GATES = {
     "crates/inputs/src/ffi/mod.rs": ("ffmpeg", "ndi", "srt", "decklink", "aja"),
     "crates/inputs/src/capture/mod.rs": ("media_foundation", "v4l2"),
+    "crates/encode/src/ffi/mod.rs": ("ffmpeg",),
+    "crates/outputs/src/ffi/mod.rs": ("ffmpeg", "srt", "ndi"),
 }
 NATIVE = {
-    name: f"{gate.removesuffix('mod.rs')}{name}/"
+    f"{gate.split('/')[1]}/{name}": f"{gate.removesuffix('mod.rs')}{name}/"
     for gate, names in GATES.items() for name in names
 }
 

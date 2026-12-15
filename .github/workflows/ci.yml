@@ -93,6 +93,10 @@ jobs:
       - run: cargo build --locked --workspace --no-default-features --features inputs/ffmpeg
       - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/ffmpeg -- -D warnings
       - run: cargo test --locked --workspace --no-default-features --features inputs/ffmpeg -- --nocapture
+      - name: Check encoder and muxer without a hardware or SRT dependency
+        run: cargo clippy --locked --workspace --all-targets --no-default-features --features encode/ffmpeg,outputs/ffmpeg -- -D warnings
+      - name: Test live codecs, isolated outputs and stalled RTMP cancellation
+        run: cargo test --locked --workspace --no-default-features --features encode/gpl-codecs,outputs/ffmpeg -- --nocapture
       - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/capture -- -D warnings
       - run: cargo test --locked --workspace --no-default-features --features inputs/capture -- --nocapture
       - name: Install system libsrt with OpenSSL

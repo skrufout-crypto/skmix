@@ -23,6 +23,11 @@ use crate::{engine::Window, MixerEngine, ProgramFrame, RenderJob};
 pub trait MixerSink: Send {
     fn video(&mut self, frame: ProgramFrame);
     fn audio(&mut self, frame: AudioFrame);
+    /// Sampled immediately before submission. None preserves the configured
+    /// format for a consumer that manages its own packing policy.
+    fn wants_uyvy(&self) -> Option<bool> {
+        None
+    }
     fn tick(&mut self, _tick: ClockTick, _job: Option<RenderJob>, _snapshot: &TelemetrySnapshot) {}
     /// Cut notification at the clock boundary. The aliases can be bound now;
     /// submit sampling work in `views()`, after this tick's GPU uploads.
@@ -180,6 +185,9 @@ impl MixerSession {
             }
         }
         self.collect(sink)?;
+        if let Some(enabled) = sink.wants_uyvy() {
+            self.engine.set_uyvy(enabled);
+        }
         let job = self.engine.render(tick, &self.inputs)?;
         self.audio
             .tick(tick, self.engine.metrics().slates.map(|lost| !lost))?;
