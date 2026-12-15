@@ -114,14 +114,22 @@ impl MixerSession {
         self.audio.stats()
     }
 
+    // Other workspace consumers can enable audio/cpal independently of mixer/cpal.
+    fn check_source(command: &ControlCommand) -> Result<(), MediaError> {
+        if !cfg!(feature = "cpal")
+            && matches!(
+                command,
+                ControlCommand::SetAudioSource(AudioSourceSelect::ExternalCpal)
+            )
+        {
+            return Err(MediaError::UnsupportedFormat);
+        }
+        Ok(())
+    }
+
     fn forward(&mut self, command: ControlCommand) -> Result<(), MediaError> {
+        Self::check_source(&command)?;
         match command {
-            // Workspace builds may enable audio/cpal via a different consumer.
-            // A manual step must enforce the same policy as the threaded port.
-            #[cfg(not(feature = "cpal"))]
-            ControlCommand::SetAudioSource(AudioSourceSelect::ExternalCpal) => {
-                Err(MediaError::UnsupportedFormat)
-            }
             ControlCommand::Cut(id) => {
                 self.audio.command(ControlCommand::Cut(id))?;
                 self.engine.cut(id);
@@ -288,13 +296,7 @@ impl MixerThread {
     /// # Errors
     /// Rejects output commands and reports a busy or stopped worker.
     pub fn command(&self, command: ControlCommand) -> Result<(), MediaError> {
-        #[cfg(not(feature = "cpal"))]
-        if matches!(
-            command,
-            ControlCommand::SetAudioSource(AudioSourceSelect::ExternalCpal)
-        ) {
-            return Err(MediaError::UnsupportedFormat);
-        }
+        MixerSession::check_source(&command)?;
         if matches!(
             command,
             ControlCommand::StartOutput(_)
