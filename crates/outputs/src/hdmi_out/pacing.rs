@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 pub(super) struct Pacer {
     completed: Option<Instant>,
     guard: Duration,
+    recovery: Duration,
+    stalled: bool,
 }
 
 impl Pacer {
@@ -19,16 +21,27 @@ impl Pacer {
             .clamp(24_000, 60_000);
         Self {
             completed: None,
+            recovery: Duration::from_nanos(2_000_000_000_000 / u64::from(rate)),
+            stalled: false,
             guard: Duration::from_nanos(720_000_000_000 / u64::from(rate)),
         }
     }
 
     pub fn ready(&self, now: Instant) -> bool {
+        let guard = if self.stalled {
+            self.recovery
+        } else {
+            self.guard
+        };
         self.completed
-            .is_none_or(|last| now.saturating_duration_since(last) >= self.guard)
+            .is_none_or(|last| now.saturating_duration_since(last) >= guard)
     }
 
-    pub fn completed(&mut self, now: Instant) {
+    pub fn completed(&mut self, now: Instant, acquire_us: u64) {
+        // A prolonged DXGI acquire can also delay remapping mixer uploads.
+        // Leave two refresh periods free before competing for the queue
+        // again. The first prompt acquisition restores normal pacing.
+        self.stalled = acquire_us >= 8_000;
         self.completed = Some(now);
     }
 }
@@ -42,14 +55,29 @@ mod tests {
         let start = Instant::now();
         let mut pacer = Pacer::new(None);
         assert!(pacer.ready(start));
-        pacer.completed(start);
+        pacer.completed(start, 0);
         for ms in [0, 1, 7, 11] {
             assert!(!pacer.ready(start + Duration::from_millis(ms)));
         }
         assert!(pacer.ready(start + Duration::from_millis(12)));
-        pacer.completed(start + Duration::from_millis(34));
+        pacer.completed(start + Duration::from_millis(34), 0);
         assert!(!pacer.ready(start + Duration::from_millis(35)));
         assert!(pacer.ready(start + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn stalled_acquire_gives_the_mixer_two_refresh_periods_to_recover() {
+        let start = Instant::now();
+        let mut pacer = Pacer::new(Some(59_000));
+        for delay in [8_000, 28_000] {
+            pacer.completed(start, delay);
+            assert!(!pacer.ready(start + Duration::from_millis(21)));
+            assert!(!pacer.ready(start + Duration::from_millis(33)));
+            assert!(pacer.ready(start + Duration::from_millis(34)));
+        }
+        let next = start + Duration::from_millis(35);
+        pacer.completed(next, 100);
+        assert!(pacer.ready(next + Duration::from_millis(16)));
     }
 
     #[test]
@@ -60,7 +88,7 @@ mod tests {
             for i in 0..fps * 10 {
                 let now = start + Duration::from_nanos(i * 1_000_000_000 / fps);
                 assert!(pacer.ready(now));
-                pacer.completed(now + Duration::from_micros(450));
+                pacer.completed(now + Duration::from_micros(450), 0);
             }
         }
     }
@@ -79,7 +107,10 @@ mod tests {
                     + Duration::from_nanos(draws.saturating_sub(1) * 1_000_000_000_000 / 59_950);
                 let wait = next_slot.saturating_duration_since(now);
                 longest_wait = longest_wait.max(wait);
-                pacer.completed(now + wait + Duration::from_micros(250));
+                pacer.completed(
+                    now + wait + Duration::from_micros(250),
+                    u64::try_from(wait.as_micros()).unwrap(),
+                );
                 draws += 1;
             }
         }

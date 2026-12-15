@@ -269,7 +269,7 @@ impl Renderer {
         let present = Instant::now();
         frame.present();
         let completed = Instant::now();
-        self.pacer.completed(completed);
+        self.pacer.completed(completed, stats.last_calls.acquire_us);
         stats.last_calls.present_us = micros(completed.duration_since(present));
         stats.presented += 1;
         Ok(true)
