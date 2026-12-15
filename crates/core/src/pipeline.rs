@@ -72,16 +72,31 @@ impl<T> LatestFrameSlot<T> {
 
     /// Publish the new frame. Destructors, including pool returns, run outside the lock.
     pub fn push(&self, frame: T) {
-        let displaced = {
-            let mut slot = self.state.lock();
-            let displaced = slot.latest.replace(frame);
-            slot.stats.last_push_instant = Some(Instant::now());
-            slot.stats.pushed += 1;
-            if displaced.is_some() {
-                slot.stats.overwritten_drops += 1;
+        Self::publish(self.state.lock(), frame);
+    }
+
+    /// For device callbacks that must never wait for the consumer.
+    pub(crate) fn try_push(&self, frame: T) -> bool {
+        // A consumer may be finishing its pointer swap. Never park the
+        // producer or wait for an unbounded interval in a device callback.
+        for _ in 0..16 {
+            if let Some(slot) = self.state.try_lock() {
+                Self::publish(slot, frame);
+                return true;
             }
-            displaced
-        };
+            std::hint::spin_loop();
+        }
+        false
+    }
+
+    fn publish(mut slot: parking_lot::MutexGuard<'_, SlotState<T>>, frame: T) {
+        let displaced = slot.latest.replace(frame);
+        slot.stats.last_push_instant = Some(Instant::now());
+        slot.stats.pushed += 1;
+        if displaced.is_some() {
+            slot.stats.overwritten_drops += 1;
+        }
+        drop(slot);
         drop(displaced);
     }
 

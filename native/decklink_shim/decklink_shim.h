@@ -1,17 +1,22 @@
 #ifndef SKMIX_DECKLINK_SHIM_H
 #define SKMIX_DECKLINK_SHIM_H
 
-#include <stdint.h>
+#include "../skmix_sdi.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Proposed ABI only. The adapter owns the handle. Catch all C++ exceptions
- * inside the adapter and return an error code. Zero means success. */
-typedef struct skmix_decklink_device skmix_decklink_device;
-int32_t skmix_decklink_open(uint32_t device_index, skmix_decklink_device **out_device);
-int32_t skmix_decklink_close(skmix_decklink_device *device);
+/* Read-only. *count is the total, even if capacity is zero. */
+int32_t skmix_decklink_enumerate(SkDevice *out, uint32_t capacity,
+                                uint32_t *count, SkError *error);
+
+/* The calling worker owns the session. All frame borrows end before return. */
+int32_t skmix_decklink_run(const SkConfig *config, const SkSink *sink, SkError *error);
+
+/* A future playback API will use a separate opaque handle. It can reuse
+ * the enumerated persistent ID without exposing vendor types or input state. */
+typedef struct SkDeckLinkOutput SkDeckLinkOutput;
 
 #ifdef __cplusplus
 }

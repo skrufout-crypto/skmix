@@ -85,3 +85,4 @@ include/
 # Only our C ABI declarations are part of the repository.
 !/native/decklink_shim/decklink_shim.h
 !/native/aja_shim/aja_shim.h
+!/native/skmix_sdi.h

@@ -5,7 +5,11 @@
 mod audio;
 mod codec;
 mod demux;
+#[cfg(feature = "capture")]
+mod mjpeg;
 mod video;
+#[cfg(feature = "capture")]
+pub(crate) use mjpeg::MjpegDecoder;
 
 use std::{
     sync::{atomic::AtomicBool, Arc},

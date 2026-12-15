@@ -82,6 +82,13 @@ impl InputSender {
         self.video.push(frame);
     }
 
+    /// Nonblocking publication for real-time device callbacks.
+    /// Returns false and releases the frame if the slot is being read.
+    #[must_use]
+    pub fn try_push_video(&self, frame: VideoFrame) -> bool {
+        self.video.try_push(frame)
+    }
+
     /// # Errors
     /// Drops the new audio block if full or disconnected. Never waits for space.
     pub fn try_push_audio(&self, frame: AudioFrame) -> Result<(), MediaError> {

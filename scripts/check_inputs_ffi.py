@@ -18,9 +18,13 @@ GUARDS = {
 }
 GUARDS["crates/app/src/main.rs"] = "forbid"
 GUARDS["crates/inputs/src/lib.rs"] = "deny"
-GATE = "crates/inputs/src/ffi/mod.rs"
+GATES = {
+    "crates/inputs/src/ffi/mod.rs": ("ffmpeg", "ndi", "srt", "decklink", "aja"),
+    "crates/inputs/src/capture/mod.rs": ("media_foundation", "v4l2"),
+}
 NATIVE = {
-    name: f"crates/inputs/src/ffi/{name}/" for name in ("ffmpeg", "ndi", "srt")
+    name: f"{gate.removesuffix('mod.rs')}{name}/"
+    for gate, names in GATES.items() for name in names
 }
 
 # Preserve positions while masking literals and comments. A lifetime such as
@@ -36,7 +40,7 @@ BLOCK_EDGE = re.compile(r"/\*|\*/")
 RELAX = re.compile(r"\b(?:allow|warn|expect)\s*\([^)]*\bunsafe_code\b")
 GATE_ATTR = re.compile(
     r"#\s*\[\s*(allow\s*\(\s*unsafe_code\s*,?\s*\))\s*\]\s*"
-    r"(?:pub(?:\s*\(\s*crate\s*\))?\s+)?mod\s+(ffmpeg|ndi|srt)\s*;"
+    r"(?:pub(?:\s*\(\s*crate\s*\))?\s+)?mod\s+(\w+)\s*;"
 )
 UNSAFE = re.compile(r"\bunsafe\b\s*(?:(?P<block>\{)|(?:extern\s+)?(?P<fn>fn)\b)?")
 
@@ -88,7 +92,7 @@ def audit(root):
         path.relative_to(root).as_posix(): path
         for path in sorted((root / "crates").rglob("*.rs"))
     }
-    required = set(GUARDS) | {GATE} | {p + "mod.rs" for p in NATIVE.values()}
+    required = set(GUARDS) | set(GATES) | {p + "mod.rs" for p in NATIVE.values()}
     for path in sorted(required - files.keys()):
         errors.append(f"{path}:1 missing required Rust file")
 
@@ -106,8 +110,8 @@ def audit(root):
             else:
                 print(f"{path}  {level}(unsafe_code)")
 
-        gates = {m.start(1): m[2] for m in GATE_ATTR.finditer(code)} if path == GATE else {}
-        if path == GATE and sorted(gates.values()) != sorted(NATIVE):
+        gates = {m.start(1): m[2] for m in GATE_ATTR.finditer(code)} if path in GATES else {}
+        if path in GATES and sorted(gates.values()) != sorted(GATES[path]):
             errors.append(f"{path}:1 expected one #[allow(unsafe_code)] per adapter")
         for attr in RELAX.finditer(code):
             line = code.count("\n", 0, attr.start()) + 1

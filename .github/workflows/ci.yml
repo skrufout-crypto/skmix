@@ -33,8 +33,12 @@ jobs:
       - run: cargo build --locked --workspace --no-default-features
       - run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
       - run: cargo test --locked --workspace --no-default-features -- --nocapture
-      - run: cargo clippy --locked --workspace --all-targets --features inputs/ndi -- -D warnings
-      - run: cargo test --locked --workspace --features inputs/ndi -- --nocapture
+      - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/ndi -- -D warnings
+      - run: cargo test --locked --workspace --no-default-features --features inputs/ndi -- --nocapture
+      - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/decklink -- -D warnings
+      - run: cargo test --locked --workspace --no-default-features --features inputs/decklink -- --nocapture
+      - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/aja-ntv2 -- -D warnings
+      - run: cargo test --locked --workspace --no-default-features --features inputs/aja-ntv2 -- --nocapture
       - name: Verify the allocation counter and clock on the virtual runner
         env:
           SKMIX_VIRTUAL_CI: "1"
@@ -57,7 +61,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswresample-dev
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libasound2-dev linux-libc-dev
       - name: Install pinned shared FFmpeg and libclang
         if: runner.os == 'Windows'
         shell: pwsh
@@ -80,9 +84,11 @@ jobs:
       - run: rustup default stable
       - run: rustc -vV
       - run: ffmpeg -version
-      - run: cargo build --locked --workspace --features inputs/ffmpeg
-      - run: cargo clippy --locked --workspace --all-targets --features inputs/ffmpeg -- -D warnings
-      - run: cargo test --locked --workspace --features inputs/ffmpeg -- --nocapture
+      - run: cargo build --locked --workspace --no-default-features --features inputs/ffmpeg
+      - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/ffmpeg -- -D warnings
+      - run: cargo test --locked --workspace --no-default-features --features inputs/ffmpeg -- --nocapture
+      - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/capture -- -D warnings
+      - run: cargo test --locked --workspace --no-default-features --features inputs/capture -- --nocapture
       - name: Install system libsrt with OpenSSL
         if: runner.os == 'Linux'
         run: sudo apt-get install -y --no-install-recommends libsrt-openssl-dev libssl-dev
@@ -97,8 +103,15 @@ jobs:
           7z x $archive "-o$env:RUNNER_TEMP\srt" 'include\*' 'lib\Release-x64\*' 'libsrt.props' 'LICENSE.txt' -r -y -bso0
           if ($LASTEXITCODE -ne 0) { throw 'SRT extraction failed' }
           "SRT_DIR=$env:RUNNER_TEMP\srt" >> $env:GITHUB_ENV
-      - run: cargo clippy --locked --workspace --all-targets --features inputs/srt,inputs/ndi -- -D warnings
-      - run: cargo test --locked --workspace --features inputs/srt -- --nocapture
+      - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/srt,inputs/ndi -- -D warnings
+      - run: cargo test --locked --workspace --no-default-features --features inputs/srt -- --nocapture
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --all-features -- --nocapture
+      - name: Exercise capture with a disposable Linux virtual camera
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        env:
+          SKMIX_CI_V4L2LOOPBACK: '1'
+        run: bash scripts/test_v4l2loopback.sh
 
   msrv:
     runs-on: ubuntu-latest

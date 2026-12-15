@@ -2,14 +2,19 @@
 
 [![Workspace CI](https://github.com/skrufout-crypto/skmix/actions/workflows/ci.yml/badge.svg)](https://github.com/skrufout-crypto/skmix/actions/workflows/ci.yml)
 
-SKMIX — Rust-проект для спортивных трансляций с четырьмя входами и прямым переключением программы. На Этапе 3 библиотека `inputs` принимает NDI 6 и MPEG-TS по SRT в режимах Caller и Listener. CLI создаёт, проверяет и восстанавливает сессии. Захват запускается через API библиотеки и интеграционные тесты. Микшер, выходы и операторский экран пока в разработке.
+SKMIX — Rust-проект для спортивных трансляций с четырьмя входами и прямым переключением программы. На Этапе 4 к файловым входам, NDI 6 и MPEG-TS по SRT добавлены входы SDI и нативный захват Windows и Linux. CLI создаёт, проверяет и восстанавливает сессии. Захват запускается через API библиотеки и интеграционные тесты. Микшер, выходы и операторский экран пока в разработке.
 
 | Флаг пакета `inputs` | Источники | Подготовка |
 |---|---|---|
-| По умолчанию | Тестовая таблица и PNG | Rust и системный линкер |
+| `--no-default-features` | Тестовая таблица и PNG | Rust и системный линкер |
 | `ffmpeg` | Циклический MP4 и потоки H.264 | [FFmpeg и libclang](docs/build_ffmpeg.md) |
 | `ndi` | Поиск и приём NDI, выбор стереопары | [NDI Runtime 6](docs/sdk_ndi_srt.md#ndi-6) при запуске источника |
 | `srt` | H.264 и AAC по SRT, шифрование и переподключение | [Haivision libsrt 1.5.x](docs/sdk_ndi_srt.md#srt-15x), автоматически включает `ffmpeg` |
+| `decklink` | Duo 2 и Quad 2 | [Desktop Video SDK](docs/capture_hardware.md#decklink) либо C++17 mock |
+| `aja-ntv2` | Corvid 44, 44 12G, 88, 24 | [libajantv2](docs/capture_hardware.md#aja-corvid) либо C++17 mock |
+| `capture` | USB и PCIe, U-TAP | [Media Foundation или V4L2](docs/capture_hardware.md#usb-и-pcie), FFmpeg для MJPEG |
+
+В пакете `inputs` по умолчанию включены два флага SDI, чтобы обычный `cargo test` выполнял обе группы тестов C ABI. Приложение `app` подключает только явно выбранные флаги. При отсутствии SDK конструкторы физических входов сообщают об ошибке. Синтетические кадры доступны только через явный вызов `new_mock`.
 
 ## Быстрый старт
 
@@ -34,6 +39,15 @@ python scripts/check_inputs_ffi.py
 ```
 
 В тестах ядра есть два 15-секундных прогона часов и 15-секундная имитация четырёх входов. Локальные метрики создаются в `artifacts/debug/`. CI проверяет Windows и Ubuntu, а также совместимость с Rust 1.82. [Приёмочные тесты release и контракты ядра](docs/core_contracts.md) описывают точность, аллокации и бюджет памяти.
+
+### Аппаратные входы Этапа 4
+
+[Подготовка SDK, схемы коммутации и протокол стенда](docs/capture_hardware.md). Здесь перечислены команды отдельных проверок. Последняя требует установленных библиотек FFmpeg и системных компонентов захвата.
+
+```sh
+cargo test --locked -p inputs --test sdi_mock
+cargo test --locked -p inputs --no-default-features --features capture
+```
 
 ### Сетевые входы Этапа 3
 
@@ -67,6 +81,6 @@ git hook run pre-commit
 - `inputs::from_channel_config` создаёт вход из полной конфигурации канала, включая `audio_channel_pair`. Для `inputs::from_config` достаточно конфигурации источника, стереопара по умолчанию — 0.
 - `audio`, `mixer`, `ui`, `encode` и `outputs` пока представлены каркасами.
 
-В `core`, `config`, `audio`, `mixer`, `ui` и `app` сохраняется безусловный `forbid(unsafe_code)`. В `inputs` действует `deny(unsafe_code)` с локальными разрешениями в `src/ffi/ffmpeg`, `src/ffi/ndi` и `src/ffi/srt`. CI проверяет расположение блоков и пояснения `// SAFETY:`. В `encode` и `outputs` остаётся `forbid` до появления собственных FFI-модулей. Публичный API адаптеров безопасен.
+В `core`, `config`, `audio`, `mixer`, `ui` и `app` сохраняется безусловный `forbid(unsafe_code)`. В `inputs` действует `deny(unsafe_code)` с локальными разрешениями в `src/ffi/ffmpeg`, `src/ffi/ndi`, `src/ffi/srt`, `src/ffi/decklink`, `src/ffi/aja`, `src/capture/media_foundation` и `src/capture/v4l2`. CI проверяет расположение блоков и пояснения `// SAFETY:`. В `encode` и `outputs` остаётся `forbid` до появления собственных FFI-модулей. Публичный API адаптеров безопасен.
 
 [Схема сессии](docs/config_schema.md) · [Подготовка SDK и C ABI](docs/sdk_setup.md) · [1080p50](configs/default_sports_1080p50.toml) · [1080p60](configs/default_sports_1080p60.toml)

@@ -5,14 +5,29 @@
 use skmix_config::{InputChannelConfig, InputSourceConfig};
 use skmix_core::{ChannelId, FramePool, FrameRate, MediaError, VideoInput};
 
+#[cfg(feature = "capture")]
+pub mod capture;
 pub mod png;
+#[cfg(feature = "capture")]
+pub use capture::{CaptureConfig, CaptureDevice, CaptureInput};
 pub mod test_pattern;
 mod worker;
 pub use png::PngInput;
 pub use test_pattern::TestPatternInput;
 
-#[cfg(any(feature = "ffmpeg", feature = "ndi"))]
+#[cfg(any(
+    feature = "ffmpeg",
+    feature = "ndi",
+    feature = "decklink",
+    feature = "aja-ntv2"
+))]
 mod ffi;
+#[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+pub mod sdi;
+#[cfg(feature = "aja-ntv2")]
+pub use sdi::AjaCorvidInput;
+#[cfg(feature = "decklink")]
+pub use sdi::DeckLinkInput;
 #[cfg(feature = "ndi")]
 pub mod ndi;
 #[cfg(feature = "ndi")]
@@ -53,7 +68,7 @@ pub fn from_config(
     create(id, pools, source, project_rate, 0)
 }
 
-/// Build from a full channel, including the zero-based NDI audio pair.
+/// Build from a full channel, including its zero-based audio pair.
 ///
 /// # Errors
 /// Rejects invalid pair indices, unavailable features and unsupported sources.
@@ -72,6 +87,7 @@ pub fn from_channel_config(
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn create(
     id: ChannelId,
     pools: InputPools,
@@ -162,7 +178,41 @@ fn create(
                 "enable the srt feature for this source".into(),
             ))
         }
-        _ => return Err(MediaError::UnsupportedFormat),
+        #[cfg(feature = "capture")]
+        InputSourceConfig::CaptureDevice {
+            device_name_or_id,
+            audio_device_name,
+            preferred_format,
+            width,
+            height,
+            fps,
+        } => Box::new(CaptureInput::new(
+            id,
+            pools,
+            CaptureConfig {
+                device_name_or_id: device_name_or_id.clone(),
+                audio_device_name: audio_device_name.clone(),
+                preferred_format: *preferred_format,
+                width: *width,
+                height: *height,
+                fps: *fps,
+                audio_channel_pair: audio_pair,
+            },
+        )),
+        #[cfg(not(feature = "capture"))]
+        InputSourceConfig::CaptureDevice { .. } => return Err(MediaError::UnsupportedFormat),
+        #[cfg(feature = "decklink")]
+        InputSourceConfig::DeckLink { .. } => {
+            Box::new(DeckLinkInput::new(id, pools, source, audio_pair)?)
+        }
+        #[cfg(not(feature = "decklink"))]
+        InputSourceConfig::DeckLink { .. } => return Err(MediaError::UnsupportedFormat),
+        #[cfg(feature = "aja-ntv2")]
+        InputSourceConfig::AjaCorvid { .. } => {
+            Box::new(AjaCorvidInput::new(id, pools, source, audio_pair)?)
+        }
+        #[cfg(not(feature = "aja-ntv2"))]
+        InputSourceConfig::AjaCorvid { .. } => return Err(MediaError::UnsupportedFormat),
     };
     Ok(Some(adapter))
 }

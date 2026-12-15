@@ -17,12 +17,14 @@ pedantic = { level = "deny", priority = -1 }
 undocumented_unsafe_blocks = "deny"
 
 [features]
-default = []
+# Run the C ABI suites in plain workspace cargo test. The app depends on
+# inputs with default-features = false and opts into each driver separately.
+default = ["decklink", "aja-ntv2"]
 ndi = ["dep:libloading"]
 srt = ["ffmpeg", "dep:bindgen", "dep:pkg-config", "dep:socket2"]
-decklink = []
-aja-ntv2 = []
-capture = []
+decklink = ["dep:cc", "dep:crossbeam-queue"]
+aja-ntv2 = ["dep:cc", "dep:crossbeam-queue"]
+capture = ["ffmpeg", "dep:ffmpeg-next", "dep:windows", "dep:windows-core", "dep:v4l", "dep:alsa"]
 ffmpeg = ["dep:ffmpeg-sys-next", "dep:libc"]
 
 [dependencies]
@@ -30,15 +32,33 @@ skmix_core.workspace = true
 skmix_config.workspace = true
 image.workspace = true
 tracing.workspace = true
+crossbeam-queue = { workspace = true, optional = true }
 ffmpeg-sys-next = { workspace = true, optional = true }
+ffmpeg-next = { version = "=8.1.0", default-features = false, features = ["format"], optional = true }
 libc = { workspace = true, optional = true }
 libloading = { version = "0.8", optional = true }
 socket2 = { version = "0.5", optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-core = { version = "0.58", optional = true }
+windows = { version = "0.58", optional = true, features = [
+    "implement",
+    "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties",
+    "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_MediaFoundation",
+    "Win32_System_Com", "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+v4l = { version = "0.14", optional = true }
+alsa = { version = "0.9", optional = true }
+
 [build-dependencies]
+cc = { version = "1", optional = true }
 bindgen = { version = "0.72", default-features = false, features = ["runtime"], optional = true }
 pkg-config = { version = "0.3", optional = true }
 
 [dev-dependencies]
+image = { workspace = true, features = ["jpeg"] }
 tempfile.workspace = true
 tracing-subscriber.workspace = true

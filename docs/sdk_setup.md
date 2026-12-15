@@ -32,30 +32,10 @@ cmake --build build --config Release
 cmake --install build --config Release --prefix "$SRT_PREFIX"
 ```
 
-Будущий адаптер `srt` использует заголовки и библиотеку из этого префикса. Проверьте соединение локальной пары Caller и Listener, одинаковые настройки шифрования и обработку разрыва. Перед передачей пароля в нативную библиотеку проверьте ограничения [SRTO_PASSPHRASE](https://github.com/Haivision/srt/blob/master/docs/API/API-socket-options.md#srto_passphrase) в единицах конкретной версии SDK. Схема v1 считает символы Unicode.
+Адаптер `srt` использует заголовки и библиотеку из этого префикса. Проверьте соединение локальной пары Caller и Listener, одинаковые настройки шифрования и обработку разрыва. Перед передачей пароля в нативную библиотеку проверьте ограничения [SRTO_PASSPHRASE](https://github.com/Haivision/srt/blob/master/docs/API/API-socket-options.md#srto_passphrase) в единицах конкретной версии SDK. Схема v1 считает символы Unicode.
 
-## Blackmagic Desktop Video SDK
+## Аппаратные входы
 
-Загрузите [Desktop Video SDK](https://www.blackmagicdesign.com/developer/product/capture-and-playback) и совместимый драйвер. В Desktop Video Setup проверьте профиль и привязку разъёмов. [Профиль DeckLink](https://sdk-doc.blackmagicdesign.com/decklink-sdk/HighLevel/profiles.html) может быть общим у пары субдевайсов. На следующем этапе сверяйте ID и режимы через перечисление устройств при запуске. Для Windows подготовьте интерфейсы COM из поставки SDK, для Linux — заголовки и диспетчер SDK. Флаг — `decklink`.
+Для DeckLink и AJA Corvid используйте [инструкции Этапа 4](capture_hardware.md). Cargo собирает собственные C++17 адаптеры с установленными SDK через `DECKLINK_SDK_DIR` и `AJA_NTV2_SDK_DIR`. Независимые тестовые реализации используют [тот же C ABI](../native/skmix_sdi.h). Драйверы и SDK хранятся отдельно.
 
-```powershell
-$env:DECKLINK_SDK_DIR = 'D:\SDK\DeckLink'
-cmake -S native/decklink_shim -B target/native/decklink
-```
-
-## AJA Corvid PCIe
-
-Для флага `aja-ntv2` возьмите [libajantv2 под MIT](https://github.com/aja-video/libajantv2) и совместимый драйвер платы. Сверьте перечень поддерживаемых карт и параметры проекта с README выбранной версии. Соберите библиотеку под тот же x64 toolchain, что и будущий адаптер.
-
-```powershell
-$env:AJA_NTV2_SDK_DIR = 'D:\SDK\libajantv2'
-cmake -S $env:AJA_NTV2_SDK_DIR -B target/ntv2 -DCMAKE_BUILD_TYPE=Release
-cmake --build target/ntv2 --config Release
-cmake -S native/aja_shim -B target/native/aja
-```
-
-Проверьте серийный номер, каналы, режим multi-format и одновременную работу входов с выходом. U-TAP относится к `capture` и использует Media Foundation на Windows либо V4L2 на Linux.
-
-## Что проверяет CMake сейчас
-
-Обе локальные цели типа `INTERFACE` проверяют путь к SDK, если он задан. Они не собирают драйверы и не экспортируют работающие функции. Контракты [DeckLink](../native/decklink_shim/README.md) и [AJA](../native/aja_shim/README.md) используют C ABI, непрозрачный дескриптор и коды возврата. Исключения C++ должны перехватываться внутри адаптера. Единственное локальное разрешение `unsafe` находится на модуле `inputs::ffi::ffmpeg`.
+U-TAP и другие UVC-устройства относятся к `capture`. Адаптеры используют Media Foundation и WASAPI на Windows, V4L2 и ALSA на Linux. Границы разрешённых FFI-модулей проверяет [скрипт аудита](../scripts/check_inputs_ffi.py).
