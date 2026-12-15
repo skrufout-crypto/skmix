@@ -1378,7 +1378,6 @@ dependencies = [
  "encode",
  "ffmpeg-sys-next",
  "fs2",
- "image",
  "inputs",
  "libc",
  "libloading",
