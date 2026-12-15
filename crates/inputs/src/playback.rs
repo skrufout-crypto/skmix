@@ -170,7 +170,11 @@ impl Playback {
                 }
                 self.sender
                     .set_status(InputStatus::Active { format: v.format });
-                self.sender.push_video(v);
+                if duration.is_some() {
+                    self.sender.push_file_video(v);
+                } else {
+                    self.sender.push_video(v);
+                }
             }
             Decoded::Audio(mut a) => {
                 if let Some(end) = duration {

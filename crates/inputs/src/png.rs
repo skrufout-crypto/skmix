@@ -129,7 +129,7 @@ fn run(
             break;
         }
         let capture = Instant::now();
-        tx.push_video(VideoFrame::new(
+        tx.push_file_video(VideoFrame::new(
             Arc::clone(&pixels),
             format,
             BUFFER_ALIGNMENT,

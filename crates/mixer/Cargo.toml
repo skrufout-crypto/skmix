@@ -7,3 +7,27 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:pollster"]
+cpal = ["audio/cpal"]
+bench-mp4 = ["inputs/ffmpeg"]
+bench-ndi = ["inputs/ndi"]
+decklink-live = ["inputs/decklink"]
+
+[dependencies]
+skmix_core.workspace = true
+skmix_config.workspace = true
+audio = { path = "../audio", default-features = false }
+image.workspace = true
+bytemuck.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+wgpu = { version = "24", optional = true }
+pollster = { version = "0.4", optional = true }
+
+[dev-dependencies]
+inputs.workspace = true
+tempfile.workspace = true
+stats_alloc.workspace = true

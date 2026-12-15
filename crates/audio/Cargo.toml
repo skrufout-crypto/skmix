@@ -7,3 +7,18 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = ["cpal"]
+cpal = ["dep:cpal", "dep:crossbeam-queue"]
+
+[dependencies]
+skmix_core.workspace = true
+crossbeam-channel.workspace = true
+crossbeam-queue = { workspace = true, optional = true }
+parking_lot.workspace = true
+rubato = { version = "=0.16.2", default-features = false }
+cpal = { version = "=0.15.3", optional = true }
+
+[dev-dependencies]
+stats_alloc.workspace = true

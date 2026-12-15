@@ -102,8 +102,26 @@ pub struct PoolMetrics {
     pub audio: PoolStats,
 }
 
+/// CPU wall time covers the nonblocking render step and readback of earlier
+/// submissions. GPU elapsed time is optional on devices without timestamp queries.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MixerMetrics {
+    pub cpu_ns: u64,
+    pub gpu_ns: Option<u64>,
+    pub cpu_p99_ns: u64,
+    pub gpu_p99_ns: Option<u64>,
+    pub program_drops: u64,
+    pub audio_output_drops: u64,
+    pub slates: [bool; 4],
+    pub uploads: [u64; 4],
+    pub repeats: [u64; 4],
+    pub input_gaps: [u64; 4],
+    pub slot_contention: [u64; 4],
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TelemetrySnapshot {
+    pub mixer: MixerMetrics,
     pub program: ChannelId,
     pub clock: ClockStats,
     pub actual_fps: f64,
@@ -118,6 +136,7 @@ impl TelemetrySnapshot {
     #[must_use]
     pub fn new(program: ChannelId, fps: FrameRate) -> Self {
         Self {
+            mixer: MixerMetrics::default(),
             program,
             clock: ClockStats::new(fps),
             actual_fps: 0.0,

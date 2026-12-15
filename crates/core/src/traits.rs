@@ -82,6 +82,13 @@ impl InputSender {
         self.video.push(frame);
     }
 
+    /// File workers only. A matching or faster mixer may consume a pending
+    /// frame for at most two project intervals. Never use on a capture callback.
+    pub fn push_file_video(&self, frame: VideoFrame) {
+        let rate = frame.format.source_fps;
+        self.video.push_file(frame, rate);
+    }
+
     /// Nonblocking publication for real-time device callbacks.
     /// Returns false and releases the frame if the slot is being read.
     #[must_use]

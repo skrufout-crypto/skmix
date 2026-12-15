@@ -1,6 +1,12 @@
-//! Native-resolution RGBA test card and phase-continuous stereo tone.
+//! Native-resolution RGBA or 10-bit V210 test card and phase-continuous stereo tone.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use skmix_core::{
     AudioFormat, AudioFrame, ChannelId, ColorMatrix, ColorRange, InputSender, InputStatus,
@@ -17,10 +23,12 @@ pub struct TestPatternInput {
     worker: Worker,
     pools: InputPools,
     pattern: Pattern,
+    enabled: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Copy)]
 struct Pattern {
+    v210: bool,
     width: u32,
     height: u32,
     fps: u32,
@@ -39,14 +47,32 @@ impl TestPatternInput {
     ) -> Self {
         Self {
             worker: Worker::new(id),
+            enabled: None,
             pools,
             pattern: Pattern {
+                v210: false,
                 width,
                 height,
                 fps,
                 tone_hz,
             },
         }
+    }
+
+    /// Use a moving, native 10-bit luma ramp with alternating chroma bars.
+    /// The audio clock and source pacing are identical to the RGBA test card.
+    #[must_use]
+    pub fn with_v210(mut self) -> Self {
+        self.pattern.v210 = true;
+        self
+    }
+
+    /// Simulate an interrupted cable without sending a status hint to the
+    /// downstream watchdog. PTS and the oscillator continue while muted.
+    #[must_use]
+    pub fn with_feed_enabled(mut self, enabled: Arc<AtomicBool>) -> Self {
+        self.enabled = Some(enabled);
+        self
     }
 }
 
@@ -57,9 +83,11 @@ impl VideoInput for TestPatternInput {
 
     fn start(&mut self, sender: InputSender) -> Result<(), MediaError> {
         let pattern = self.pattern;
+        let enabled = self.enabled.clone();
         let pools = self.pools.clone();
-        self.worker
-            .start(sender, move |tx, stop| pattern.run(&pools, &tx, &stop))
+        self.worker.start(sender, move |tx, stop| {
+            pattern.run(&pools, &tx, &stop, enabled.as_deref())
+        })
     }
 
     fn stop(&mut self) -> Result<(), MediaError> {
@@ -114,7 +142,13 @@ pub(super) fn send_audio(sender: &InputSender, audio: AudioFrame) -> Result<(), 
 }
 
 impl Pattern {
-    fn run(self, pools: &InputPools, tx: &InputSender, stop: &StopToken) -> Result<(), MediaError> {
+    fn run(
+        self,
+        pools: &InputPools,
+        tx: &InputSender,
+        stop: &StopToken,
+        enabled: Option<&AtomicBool>,
+    ) -> Result<(), MediaError> {
         if !(1..=48_000).contains(&self.fps) {
             return Err(MediaError::InvalidSourceFps);
         }
@@ -123,12 +157,20 @@ impl Pattern {
                 "test tone must be below 24 kHz".into(),
             ));
         }
-        let format = rgba_format(self.width, self.height, self.fps);
+        let mut format = rgba_format(self.width, self.height, self.fps);
+        if self.v210 {
+            format.pixel_format = PixelFormat::V210;
+            format.color_range = ColorRange::Limited;
+        }
         let layout = format.compute_layout(BUFFER_ALIGNMENT)?;
         let mut first = pools.video.try_acquire().ok_or(MediaError::PoolExhausted)?;
         writable(&mut first, layout.total_bytes)?;
         let mut first = Some(first);
-        let bars = Bars::new(self.width as usize, layout.strides[0]);
+        let bars = if self.v210 {
+            Bars::ten_bit(self.width, layout.strides[0])
+        } else {
+            Bars::new(self.width as usize, layout.strides[0])
+        };
         let period = Duration::from_nanos(1_000_000_000 / u64::from(self.fps));
         let mut epoch = Instant::now();
         for sequence in 0.. {
@@ -159,6 +201,9 @@ impl Pattern {
             }
             if sequence == 0 {
                 tx.set_status(InputStatus::Active { format });
+            }
+            if enabled.is_some_and(|v| !v.load(Ordering::Acquire)) {
+                continue;
             }
             if let Some(data) = video {
                 tx.push_video(VideoFrame::new(
@@ -230,6 +275,25 @@ struct Bars {
 }
 
 impl Bars {
+    fn ten_bit(width: u32, stride: usize) -> Self {
+        let mut rows = std::array::from_fn(|_| vec![0; stride]);
+        for (row, (cb, cr)) in rows.iter_mut().zip([(512, 512), (408, 608), (616, 416)]) {
+            let word = |a: u32, b: u32, c: u32| (a | b << 10 | c << 20).to_le_bytes();
+            for (x, group) in (0..width).step_by(6).zip(row.chunks_exact_mut(16)) {
+                let y = |dx: u32| 64 + (x + dx).min(width - 1) * 876 / (width - 1);
+                for (bytes, data) in group.chunks_exact_mut(4).zip([
+                    word(cb, y(0), cr),
+                    word(y(1), cb, y(2)),
+                    word(cr, y(3), cb),
+                    word(y(4), cr, y(5)),
+                ]) {
+                    bytes.copy_from_slice(&data);
+                }
+            }
+        }
+        Self { rows, stride }
+    }
+
     fn new(width: usize, stride: usize) -> Self {
         let mut rows = std::array::from_fn(|_| vec![0; stride]);
         for x in 0..width {
@@ -261,9 +325,21 @@ impl Bars {
         for (y, row) in pixels.chunks_exact_mut(self.stride).enumerate() {
             let strip = usize::from(y >= 2 * height / 3) + usize::from(y >= 3 * height / 4);
             row.copy_from_slice(&self.rows[strip]);
-            row[4 * marker..4 * end].fill(255);
+            if pattern.v210 {
+                // White group: Cb/Cr at 512, luma at 940, high two bits clear.
+                let start = marker / 6 * 16;
+                let a = (0x200_u32 | 0x3ac << 10 | 0x200 << 20).to_le_bytes();
+                let b = (0x3ac_u32 | 0x200 << 10 | 0x3ac << 20).to_le_bytes();
+                for (dst, src) in row[start..start + 16].chunks_exact_mut(4).zip([a, b, a, b]) {
+                    dst.copy_from_slice(&src);
+                }
+            } else {
+                row[4 * marker..4 * end].fill(255);
+            }
         }
-        draw_number(pixels, self.stride, width, height, sequence);
+        if !pattern.v210 {
+            draw_number(pixels, self.stride, width, height, sequence);
+        }
     }
 }
 
@@ -317,8 +393,29 @@ mod tests {
     use skmix_core::FramePool;
 
     #[test]
+    fn ten_bit_pattern_is_padded_v210_with_moving_white_marker() {
+        let pattern = Pattern {
+            v210: true,
+            width: 1920,
+            height: 12,
+            fps: 25,
+            tone_hz: 0,
+        };
+        let bars = Bars::ten_bit(1920, 5120);
+        let mut pixels = vec![255; 5120 * 12];
+        bars.draw(&mut pixels, pattern, 0);
+        let first =
+            |pixels: &[u8]| (u32::from_le_bytes(pixels[..4].try_into().unwrap()) >> 10) & 1023;
+        assert_eq!(first(&pixels), 940);
+        bars.draw(&mut pixels, pattern, 1);
+        assert_eq!(first(&pixels), 64);
+        assert!(pixels.chunks_exact(4).all(|word| word[3] < 64));
+    }
+
+    #[test]
     fn fractional_frame_boundaries_preserve_tone_phase_and_exact_sample_total() {
         let pattern = Pattern {
+            v210: false,
             width: 321,
             height: 181,
             fps: 29,
@@ -352,6 +449,7 @@ mod tests {
     #[test]
     fn number_changes_after_marker_wrap_and_padding_is_clear() {
         let pattern = Pattern {
+            v210: false,
             width: 321,
             height: 181,
             fps: 29,
