@@ -2,7 +2,24 @@
 #![deny(unsafe_code)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
-#[cfg(any(feature = "ffmpeg", feature = "ndi"))]
+// Both directions share a single copy of each C++ shim, including its
+// per-device exclusion state. The native libraries are linked by inputs.
+#[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+use inputs as _;
+
+#[cfg(feature = "aja-ntv2")]
+pub mod aja_out;
+#[cfg(feature = "hdmi")]
+pub mod hdmi_out;
+#[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+pub mod sdi_out;
+
+#[cfg(any(
+    feature = "ffmpeg",
+    feature = "ndi",
+    feature = "decklink",
+    feature = "aja-ntv2"
+))]
 mod ffi;
 #[cfg(feature = "ffmpeg")]
 pub mod live;
@@ -25,6 +42,8 @@ pub use srt_out::SrtOutput;
 
 /// Build-time selections for diagnostics. Runtime SDK availability is separate.
 pub const REQUESTED_FEATURES: &[&str] = &[
+    #[cfg(feature = "hdmi")]
+    "hdmi",
     #[cfg(feature = "ffmpeg")]
     "ffmpeg",
     #[cfg(feature = "ndi")]

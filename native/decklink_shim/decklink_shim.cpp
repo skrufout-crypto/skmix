@@ -10,6 +10,7 @@
 #include "DeckLinkAPI.h"
 #endif
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 using namespace std::chrono_literals;
@@ -53,9 +55,6 @@ int32_t boundary(SkError* error, Action action) noexcept {
     if (error)
         *error = {};
     try {
-#ifdef _WIN32
-        Apartment com;
-#endif
         action();
         return SKMIX_OK;
     } catch (const Failure& failure) {
@@ -246,6 +245,25 @@ bool choose_duplex(IDeckLink* device, bool full, const SkSink& sink) {
         std::this_thread::sleep_for(5ms);
     }
     return false;
+}
+
+bool fixed_profile() noexcept {
+#ifdef _WIN32
+    // Use the OS environment even when the SDK and application use separate CRTs.
+    wchar_t value[2]{};
+    return GetEnvironmentVariableW(L"SKMIX_DECKLINK_NO_PROFILE_CHANGE", value, 2) == 1 &&
+           value[0] == L'1';
+#else
+    const auto* value = std::getenv("SKMIX_DECKLINK_NO_PROFILE_CHANGE");
+    return value && std::strcmp(value, "1") == 0;
+#endif
+}
+
+void require_available(IDeckLink* device, bool full) {
+    if (attribute(device, BMDDeckLinkDuplex) != (full ? bmdDuplexFull : bmdDuplexHalf))
+        throw Failure{SKMIX_INVALID, "DeckLink duplex mismatch or inactive port; profile unchanged"};
+    if (busy_state(device) != 0)
+        throw Failure{SKMIX_BUSY, "DeckLink port is busy with capture, playback or serial control"};
 }
 
 // The SDK retains the frame. A modern video buffer needs a balanced read
@@ -518,6 +536,9 @@ std::mutex open_mutex;
 extern "C" int32_t skmix_decklink_enumerate(SkDevice* out, uint32_t capacity,
                                             uint32_t* count, SkError* error) {
     return boundary(error, [&] {
+#ifdef _WIN32
+        Apartment com;
+#endif
         if (!count || (capacity && !out))
             throw Failure{SKMIX_INVALID, "Invalid DeckLink enumeration buffer"};
         *count = 0;
@@ -532,6 +553,9 @@ extern "C" int32_t skmix_decklink_enumerate(SkDevice* out, uint32_t capacity,
 
 extern "C" int32_t skmix_decklink_run(const SkConfig* config, const SkSink* sink, SkError* error) {
     return boundary(error, [&] {
+#ifdef _WIN32
+        Apartment com;
+#endif
         if (!config || !sink || !sink->frame || !sink->should_stop ||
             config->pixel_format > SKMIX_V210 || config->full_duplex > 1)
             throw Failure{SKMIX_INVALID, "Invalid DeckLink input settings"};
@@ -544,20 +568,308 @@ extern "C" int32_t skmix_decklink_run(const SkConfig* config, const SkSink* sink
         if (sink->should_stop(sink->user))
             return;
         auto device = select_device(*config);
-        if (!choose_duplex(device.get(), config->full_duplex != 0, *sink))
-            return;
-        const auto busy = busy_state(device.get());
-        if ((busy & bmdDeviceCaptureBusy) ||
-            (!config->full_duplex && (busy & bmdDevicePlaybackBusy)))
-            throw Failure{SKMIX_BUSY, "DeckLink input already in use"};
+        const bool fixed = fixed_profile();
+        if (fixed) {
+            require_available(device.get(), config->full_duplex != 0);
+        } else {
+            if (!choose_duplex(device.get(), config->full_duplex != 0, *sink))
+                return;
+            const auto busy = busy_state(device.get());
+            if ((busy & bmdDeviceCaptureBusy) ||
+                (!config->full_duplex && (busy & bmdDevicePlaybackBusy)))
+                throw Failure{SKMIX_BUSY, "DeckLink input already in use"};
+        }
         Capture capture(device.get(), config->pixel_format == SKMIX_V210);
         if (sink->should_stop(sink->user))
             return;
+        if (fixed) require_available(device.get(), config->full_duplex != 0);
         capture.start(*sink);
         opening.unlock();
         while (!sink->should_stop(sink->user)) {
             capture.service();
             std::this_thread::sleep_for(5ms);
         }
+    });
+}
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+BMDDisplayMode output_mode(uint32_t fps) {
+    switch (fps) {
+    case 25: return bmdModeHD1080p25;
+    case 30: return bmdModeHD1080p30;
+    case 50: return bmdModeHD1080p50;
+    case 60: return bmdModeHD1080p6000;
+    default: throw Failure{SKMIX_INVALID, "Unsupported SDI output rate"};
+    }
+}
+
+struct PlaybackSlot {
+    Ref<IDeckLinkMutableVideoFrame> frame;
+    std::atomic<bool> pending{false};
+    Clock::time_point submitted;
+    uint64_t age_ns = 0;
+
+    void fill(const uint8_t* src, uint32_t stride, uint32_t row) {
+        void* bytes = nullptr;
+#ifdef SKMIX_DECKLINK_VIDEO_BUFFER
+        auto buffer = query<IDeckLinkVideoBuffer>(frame.get(), IID_IDeckLinkVideoBuffer);
+        if (!buffer) throw Failure{SKMIX_FAILURE, "No writable DeckLink video buffer"};
+        check(buffer->StartAccess(bmdBufferAccessWrite), "DeckLink video buffer is not writable");
+        struct EndWrite {
+            IDeckLinkVideoBuffer* buffer;
+            ~EndWrite() { buffer->EndAccess(bmdBufferAccessWrite); }
+        } write{buffer.get()};
+        check(buffer->GetBytes(&bytes), "Cannot map DeckLink video buffer");
+#else
+        check(frame->GetBytes(&bytes), "Cannot map DeckLink video frame");
+#endif
+        if (!bytes) throw Failure{SKMIX_FAILURE, "Null DeckLink frame address"};
+        if (stride == row) {
+            std::memcpy(bytes, src, size_t(row) * 1080);
+        } else {
+            auto* dst = static_cast<uint8_t*>(bytes);
+            for (size_t y = 0; y < 1080; ++y)
+                std::memcpy(dst + y * row, src + y * stride, row);
+        }
+    }
+};
+
+// The driver owns a COM reference while callbacks can arrive. All state
+// accessible to them lives here, independent of the worker and Rust frames.
+class Completion final : public IDeckLinkVideoOutputCallback {
+    std::atomic<ULONG> references{1};
+    std::array<PlaybackSlot, 10> slots{};
+public:
+    std::atomic<uint64_t> completed{0}, late{0}, dropped{0}, last_ns{0}, max_ns{0};
+    std::atomic<bool> failed{false}, stopped{false};
+
+    void allocate(IDeckLinkOutput* output, const SkOutputConfig& cfg, BMDPixelFormat pixels) {
+        const auto row = static_cast<int>(sk_row_bytes(cfg));
+        // Reserve headroom for a repeat and already displayed frames whose
+        // callbacks are still being delivered. No allocations during playback.
+        for (size_t i = 0; i < cfg.preroll + 4; ++i) {
+            IDeckLinkMutableVideoFrame* raw = nullptr;
+            check(output->CreateVideoFrame(1920, 1080, row, pixels, bmdFrameFlagDefault, &raw),
+                  "Cannot allocate DeckLink playback frame");
+            slots[i].frame.reset(raw);
+            if (!raw || raw->GetRowBytes() != row)
+                throw Failure{SKMIX_FAILURE, "Unexpected DeckLink playback stride"};
+        }
+    }
+
+    PlaybackSlot& available() {
+        for (auto& s : slots)
+            if (s.frame && !s.pending.load()) return s;
+        throw Failure{SKMIX_FAILURE, "DeckLink scheduled frame pool exhausted"};
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** value) noexcept override {
+        if (!value) return E_POINTER;
+        *value = nullptr;
+        const auto unknown = IID_IUnknown;
+        if (std::memcmp(&id, &unknown, sizeof unknown) &&
+            std::memcmp(&id, &IID_IDeckLinkVideoOutputCallback, sizeof unknown))
+            return E_NOINTERFACE;
+        *value = static_cast<IDeckLinkVideoOutputCallback*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++references; }
+    ULONG STDMETHODCALLTYPE Release() noexcept override {
+        const auto left = --references;
+        if (!left) delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE ScheduledFrameCompleted(
+        IDeckLinkVideoFrame* frame, BMDOutputFrameCompletionResult result) noexcept override {
+        const auto now = Clock::now();
+        for (auto& s : slots) {
+            if (s.frame.get() != frame || !s.pending.load()) continue;
+            if (result != bmdOutputFrameFlushed) {
+                if (result == bmdOutputFrameDropped) {
+                    ++dropped;
+                } else {
+                    if (result == bmdOutputFrameDisplayedLate) ++late;
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        now - s.submitted);
+                    const auto age = s.age_ns + static_cast<uint64_t>(elapsed.count());
+                    last_ns.store(age);
+                    auto previous = max_ns.load();
+                    while (age > previous && !max_ns.compare_exchange_weak(previous, age)) {}
+                    ++completed;
+                }
+            }
+            s.pending.store(false);
+            return S_OK;
+        }
+        failed.store(true);
+        return E_FAIL;
+    }
+    HRESULT STDMETHODCALLTYPE ScheduledPlaybackHasStopped() noexcept override {
+        stopped.store(true);
+        return S_OK;
+    }
+};
+
+class Playback {
+#ifdef _WIN32
+    // First constructed, last destroyed. Every C entry point for this handle
+    // is called on the same thread, including destruction after open failure.
+    Apartment com;
+#endif
+    const SkOutputConfig config;
+    Ref<IDeckLink> device;
+    Ref<IDeckLinkOutput> output;
+    Ref<Completion> callback;
+    std::vector<int32_t> pcm;
+    bool video = false, audio = false, attached = false, preroll = false, started = false;
+    int64_t scheduled = 0;
+
+public:
+    explicit Playback(const SkOutputConfig& cfg)
+        : config(cfg), callback(new Completion), pcm((48000 / cfg.fps) * cfg.audio_channels) {}
+
+    void enable() {
+        std::lock_guard<std::mutex> opening(open_mutex);
+        device = select_device(config.device);
+        // A profile change can unmap the other connector. Output always
+        // checks the active profile and never calls SetActive on the pair.
+        require_available(device.get(), config.device.full_duplex != 0);
+        output = query<IDeckLinkOutput>(device.get(), IID_IDeckLinkOutput);
+        if (!output) throw Failure{SKMIX_UNAVAILABLE, "DeckLink port has no active output"};
+        const auto pixels = config.device.pixel_format == SKMIX_V210 ? bmdFormat10BitYUV : bmdFormat8BitYUV;
+        const auto mode = output_mode(config.fps);
+        Flag supported = false;
+        BMDDisplayMode actual = bmdModeUnknown;
+        check(output->DoesSupportVideoMode(bmdVideoConnectionSDI, mode, pixels, bmdNoVideoOutputConversion,
+                                           bmdSupportedVideoModeDefault, &actual, &supported),
+              "Cannot verify DeckLink output mode");
+        if (!supported)
+            throw Failure{SKMIX_INVALID, "DeckLink SDI format unavailable on this port"};
+        require_available(device.get(), config.device.full_duplex != 0);
+        check(output->EnableVideoOutput(mode, bmdVideoOutputFlagDefault),
+              "Cannot enable DeckLink video output; check port ownership", SKMIX_BUSY);
+        video = true;
+        check(output->EnableAudioOutput(bmdAudioSampleRate48kHz, bmdAudioSampleType32bitInteger,
+                                        config.audio_channels, bmdAudioOutputStreamTimestamped),
+              "Cannot enable 48 kHz 32-bit DeckLink embedded audio");
+        audio = true;
+        callback->allocate(output.get(), config, pixels);
+        check(output->SetScheduledFrameCompletionCallback(callback.get()),
+              "Cannot register DeckLink completion callback");
+        attached = true;
+        check(output->BeginAudioPreroll(), "Cannot start DeckLink audio preroll");
+        preroll = true;
+    }
+
+    void schedule(const uint8_t* src, uint32_t stride, const int32_t* stereo,
+                  uint32_t count, uint64_t age_ns) {
+        if (!src || stride < sk_row_bytes(config) || !stereo || count != 48000 / config.fps)
+            throw Failure{SKMIX_INVALID, "Invalid DeckLink video frame or stereo PCM block"};
+        auto& slot = callback->available();
+        slot.submitted = Clock::now();
+        slot.age_ns = age_ns;
+        slot.fill(src, stride, sk_row_bytes(config));
+        sk_copy_pcm(pcm.data(), stereo, count, config.audio_channels);
+        // Both timestamps use the emitted frame number, including repeats.
+        // A non-null 'written' selects the non-blocking SDK audio path.
+        uint32_t written = 0;
+        check(output->ScheduleAudioSamples(pcm.data(), count, scheduled * count, 48000, &written),
+              "DeckLink audio scheduling failed");
+        if (written != count)
+            throw Failure{SKMIX_FAILURE, "DeckLink accepted an incomplete audio packet"};
+        slot.pending.store(true);
+        check(output->ScheduleVideoFrame(slot.frame.get(), scheduled, 1, config.fps),
+              "DeckLink video scheduling failed");
+        if (++scheduled == config.preroll) {
+            check(output->EndAudioPreroll(), "Cannot end DeckLink audio preroll");
+            preroll = false;
+            check(output->StartScheduledPlayback(0, config.fps, 1.0), "Cannot start DeckLink playback");
+            started = true;
+        }
+    }
+
+    SkOutputStats snapshot() const {
+        if (callback->failed.load() || (started && callback->stopped.load()))
+            throw Failure{SKMIX_FAILURE, "Unexpected DeckLink completion or stop"};
+        SkOutputStats result{};
+        check(output->GetBufferedVideoFrameCount(&result.buffered_video),
+              "Cannot read DeckLink video depth");
+        check(output->GetBufferedAudioSampleFrameCount(&result.buffered_audio),
+              "Cannot read DeckLink audio depth");
+        result.started = started;
+        result.scheduled = static_cast<uint64_t>(scheduled);
+        result.completed = callback->completed.load();
+        result.late = callback->late.load();
+        result.dropped = callback->dropped.load();
+        // The SDK exposes late/drop outcomes, not an independent hardware
+        // underrun counter. Treat either outcome as a missed deadline.
+        result.underruns = result.late + result.dropped;
+        result.latency_ns = callback->last_ns.load();
+        result.max_latency_ns = callback->max_ns.load();
+        return result;
+    }
+
+    bool shutdown() noexcept {
+        bool ok = true;
+        auto release = [&](bool& enabled, auto action) {
+            if (!enabled) return;
+            enabled = false;
+            try { if (action() != S_OK) ok = false; }
+            catch (...) { ok = false; }
+        };
+        release(preroll, [&] { return output->EndAudioPreroll(); });
+        release(started, [&] {
+            BMDTimeValue actual = 0;
+            return output->StopScheduledPlayback(0, &actual, config.fps);
+        });
+        release(attached, [&] { return output->SetScheduledFrameCompletionCallback(nullptr); });
+        release(audio, [&] { return output->DisableAudioOutput(); });
+        release(video, [&] { return output->DisableVideoOutput(); });
+        return ok;
+    }
+
+    ~Playback() { shutdown(); }
+};
+
+} // namespace
+
+extern "C" int32_t skmix_decklink_output_open(const SkOutputConfig* config, void** handle, SkError* error) {
+    return boundary(error, [&] {
+        if (handle) *handle = nullptr;
+        if (!config || !handle || !sk_valid_output(*config) || config->mock_ppm ||
+            config->device.full_duplex > 1)
+            throw Failure{SKMIX_INVALID, "Invalid DeckLink playback settings"};
+        auto playback = std::make_unique<Playback>(*config);
+        playback->enable();
+        *handle = playback.release();
+    });
+}
+
+extern "C" int32_t skmix_decklink_output_schedule(
+    void* handle, const uint8_t* video, uint32_t stride, const int32_t* stereo,
+    uint32_t audio_frames, uint64_t age_ns, SkError* error) {
+    return boundary(error, [&] {
+        if (!handle) throw Failure{SKMIX_INVALID, "Missing DeckLink playback session"};
+        static_cast<Playback*>(handle)->schedule(video, stride, stereo, audio_frames, age_ns);
+    });
+}
+
+extern "C" int32_t skmix_decklink_output_poll(void* handle, uint32_t advance,
+                                              SkOutputStats* stats, SkError* error) {
+    return boundary(error, [&] {
+        if (!handle || !stats || advance > 1) throw Failure{SKMIX_INVALID, "Invalid DeckLink poll"};
+        *stats = static_cast<Playback*>(handle)->snapshot();
+    });
+}
+
+extern "C" int32_t skmix_decklink_output_close(void* handle, SkError* error) {
+    return boundary(error, [&] {
+        std::unique_ptr<Playback> playback(static_cast<Playback*>(handle));
+        if (playback && !playback->shutdown())
+            throw Failure{SKMIX_FAILURE, "Cannot cleanly disable DeckLink playback"};
     });
 }

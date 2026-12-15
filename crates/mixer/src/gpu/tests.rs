@@ -44,7 +44,25 @@ fn v210_shader_matches_reference_and_ring_recovers() {
     );
     probe(&views.device, &views.queue);
     check_ring(&mut gpu);
+    check_gpu_only_transition(&mut gpu);
     check_repeated_uploads(&mut gpu);
+}
+
+fn check_gpu_only_transition(gpu: &mut GpuBackend) {
+    let pools = ProgramPools::new(1);
+    gpu.submit_for(job(7), false).unwrap();
+    gpu.submit(job(8)).unwrap();
+    gpu.submit_for(job(9), false).unwrap();
+    let frame = wait(gpu, &pools).unwrap();
+    assert_eq!(frame.job.sequence, 8);
+    assert!(frame.uyvy.is_some());
+    drop(frame);
+    assert!(gpu.poll(&pools).unwrap().is_none());
+    assert_eq!(gpu.pending(), 0);
+    for pool in [pools.nv12, pools.uyvy] {
+        assert_eq!(pool.stats().total_acquires, 1);
+        assert_eq!(pool.stats().in_use, 0);
+    }
 }
 
 fn check_repeated_uploads(gpu: &mut GpuBackend) {

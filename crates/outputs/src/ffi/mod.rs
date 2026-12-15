@@ -1,3 +1,9 @@
+#[cfg(feature = "aja-ntv2")]
+#[allow(unsafe_code)]
+pub(crate) mod aja;
+#[cfg(feature = "decklink")]
+#[allow(unsafe_code)]
+pub(crate) mod decklink;
 #[cfg(feature = "ffmpeg")]
 #[allow(unsafe_code)]
 pub(crate) mod ffmpeg;

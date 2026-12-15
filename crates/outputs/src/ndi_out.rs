@@ -49,6 +49,7 @@ struct Worker {
 /// A restartable sender with a thread-confined NDI handle.
 pub struct NdiSender {
     name: String,
+    demand: Option<mixer::UyvyLease>,
     counters: Arc<Counters>,
     worker: Option<Worker>,
     // Keep global SDK teardown outside stop(). A timed-out worker also owns
@@ -65,6 +66,7 @@ impl NdiSender {
     pub fn new(cfg: &NdiOutputConfig) -> Self {
         Self {
             name: cfg.sender_name.clone(),
+            demand: None,
             counters: Arc::default(),
             worker: None,
             runtime: None,
@@ -79,6 +81,39 @@ impl NdiSender {
         let mut output = Self::new(cfg);
         RawVideoOutput::start(&mut output)?;
         Ok(output)
+    }
+
+    /// Subscribe to packed Program frames after the sender is operational.
+    /// # Errors
+    /// Returns the same errors as [`Self::start`].
+    pub fn start_with_demand(
+        cfg: &NdiOutputConfig,
+        demand: &mixer::UyvyDemand,
+    ) -> Result<Self, MediaError> {
+        let mut output = Self::start(cfg)?;
+        output.demand = Some(demand.acquire());
+        Ok(output)
+    }
+
+    /// CI uses the normal mailbox and validation with an in-process SDK sink.
+    #[cfg(all(test, feature = "ffmpeg", feature = "decklink", decklink_output_mock))]
+    pub(crate) fn loopback(demand: &mixer::UyvyDemand) -> Self {
+        let mut output = Self::new(&NdiOutputConfig {
+            enabled: true,
+            sender_name: "NDI test".into(),
+        });
+        let (tx, rx) = bounded::<Pair>(CAPACITY);
+        let counters = output.counters.clone();
+        let join = thread::spawn(move || {
+            for pair in rx {
+                drop(pair);
+                counters.frames.fetch_add(1, Relaxed);
+            }
+            Ok(())
+        });
+        output.worker = Some(Worker { tx, join });
+        output.demand = Some(demand.acquire());
+        output
     }
 
     /// Submit both tracks atomically. This never waits for the worker.
@@ -122,6 +157,7 @@ impl NdiSender {
     }
 
     pub(crate) fn stop_until(&mut self, deadline: Instant) -> Result<(), MediaError> {
+        self.demand = None;
         if let Some(worker) = self.worker.take() {
             drop(worker.tx);
             while !worker.join.is_finished() {

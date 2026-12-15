@@ -19,6 +19,7 @@ use transfer::{buffer, Readback, Timer, PACKED_BYTES, RING};
 /// The pointers select live GPU surfaces, not immutable frame snapshots.
 #[derive(Clone, Debug)]
 pub struct GpuViews {
+    pub instance: Arc<wgpu::Instance>,
     pub adapter: Arc<Adapter>,
     pub device: Arc<Device>,
     pub queue: Arc<Queue>,
@@ -27,6 +28,8 @@ pub struct GpuViews {
 }
 
 pub struct GpuBackend {
+    instance: Arc<wgpu::Instance>,
+    download: [bool; RING],
     adapter: Arc<Adapter>,
     device: Arc<Device>,
     queue: Arc<Queue>,
@@ -39,7 +42,7 @@ pub struct GpuBackend {
     pending: usize,
 }
 
-fn open() -> Result<(Adapter, Device, Queue), MediaError> {
+fn open() -> Result<(wgpu::Instance, Adapter, Device, Queue), MediaError> {
     let order = if cfg!(target_os = "windows") {
         [Backends::DX12, Backends::VULKAN]
     } else {
@@ -78,7 +81,7 @@ fn open() -> Result<(Adapter, Device, Queue), MediaError> {
         match pollster::block_on(adapter.request_device(&desc, None)) {
             Ok((device, queue)) => {
                 tracing::info!(name = %info.name, backend = ?info.backend, timestamps = !desc.required_features.is_empty(), "mixer GPU");
-                return Ok((adapter, device, queue));
+                return Ok((instance, adapter, device, queue));
             }
             Err(error) => tracing::warn!(%error, "GPU request failed"),
         }
@@ -92,7 +95,7 @@ impl GpuBackend {
     /// # Errors
     /// Returns an error if no hardware adapter can run the pipelines.
     pub fn new() -> Result<Self, MediaError> {
-        let (adapter, device, queue) = open()?;
+        let (instance, adapter, device, queue) = open()?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipelines = Pipelines::new(&device);
         let packed = buffer(
@@ -108,7 +111,9 @@ impl GpuBackend {
             return Err(MediaError::Fatal(error.to_string()));
         }
         Ok(Self {
+            instance: Arc::new(instance),
             adapter: Arc::new(adapter),
+            download: [false; RING],
             device: Arc::new(device),
             queue: Arc::new(queue),
             pipelines,
@@ -149,7 +154,12 @@ impl GpuBackend {
     /// # Errors
     /// Returns queue pressure without waiting for any pending GPU work.
     pub fn submit(&mut self, job: RenderJob) -> Result<(), MediaError> {
+        self.submit_for(job, true)
+    }
+
+    pub(super) fn submit_for(&mut self, job: RenderJob, readback: bool) -> Result<(), MediaError> {
         let index = self.next()?;
+        self.download[index] = readback;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -161,22 +171,36 @@ impl GpuBackend {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("unpack, Lanczos3, program"),
-                timestamp_writes: self.timer.as_ref().map(Timer::writes),
+                timestamp_writes: if readback {
+                    self.timer.as_ref().map(Timer::writes)
+                } else {
+                    None
+                },
             });
             for surface in &self.surfaces {
                 surface.process(&mut pass, &self.pipelines);
             }
-            self.surfaces[job.source()].pack(&mut pass, &self.pipelines, job.uyvy);
+            if readback {
+                self.surfaces[job.source()].pack(&mut pass, &self.pipelines, job.uyvy);
+            }
         }
         let slot = &mut self.readbacks[index];
-        slot.copy(&mut encoder, &self.packed, self.timer.as_ref(), job.uyvy);
+        if readback {
+            slot.copy(&mut encoder, &self.packed, self.timer.as_ref(), job.uyvy);
+        }
         self.queue.submit([encoder.finish()]);
         for surface in &mut self.surfaces {
             surface.recycle(index);
         }
-        slot.request(job);
+        if readback {
+            slot.request(job);
+        }
         self.pending += 1;
         Ok(())
+    }
+
+    pub(super) fn pending(&self) -> usize {
+        self.pending
     }
 
     /// Nonblocking FIFO readback. The oldest slot is released even when an
@@ -190,7 +214,14 @@ impl GpuBackend {
         }
         self.device.poll(wgpu::Maintain::Poll);
         let index = self.first;
-        let ready = self.readbacks[index].ready().and_then(|mapped| {
+        // Upload pages must finish remapping even for GPU-only submissions.
+        // Never consult an unused or stale download page for these frames.
+        let mapped = if self.download[index] {
+            self.readbacks[index].ready()
+        } else {
+            Ok(true)
+        };
+        let ready = mapped.and_then(|mapped| {
             self.surfaces
                 .iter()
                 .try_fold(mapped, |ok, s| Ok(ok && s.ready(index)?))
@@ -201,6 +232,9 @@ impl GpuBackend {
         self.first = (index + 1) % RING;
         self.pending -= 1;
         ready?;
+        if !self.download[index] {
+            return Ok(None);
+        }
         self.readbacks[index]
             .take(self.timer.as_ref(), pools)
             .map(Some)
@@ -214,6 +248,7 @@ impl GpuBackend {
             Arc::clone(&self.surfaces[source].view)
         });
         GpuViews {
+            instance: Arc::clone(&self.instance),
             adapter: Arc::clone(&self.adapter),
             device: Arc::clone(&self.device),
             queue: Arc::clone(&self.queue),

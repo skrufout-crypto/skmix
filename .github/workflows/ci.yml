@@ -15,7 +15,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
@@ -43,6 +43,14 @@ jobs:
       - run: cargo test --locked --workspace --no-default-features --features inputs/decklink -- --nocapture
       - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/aja-ntv2 -- -D warnings
       - run: cargo test --locked --workspace --no-default-features --features inputs/aja-ntv2 -- --nocapture
+      - name: Exercise the two SDK-free playout adapters independently
+        shell: bash
+        run: |
+          for feature in outputs/decklink outputs/aja-ntv2; do
+            cargo clippy --locked --workspace --all-targets --no-default-features --features "$feature" -- -D warnings
+          done
+      - run: cargo test --locked --workspace --no-default-features --features outputs/decklink -- --nocapture
+      - run: cargo test --locked --workspace --no-default-features --features outputs/aja-ntv2 -- --nocapture
       - name: Verify the allocation counter and clock on the virtual runner
         env:
           SKMIX_VIRTUAL_CI: "1"
@@ -56,7 +64,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
@@ -115,6 +123,10 @@ jobs:
           "SRT_DIR=$env:RUNNER_TEMP\srt" >> $env:GITHUB_ENV
       - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/srt,inputs/ndi -- -D warnings
       - run: cargo test --locked --workspace --no-default-features --features inputs/srt -- --nocapture
+      - name: Validate HDMI viewport, WGSL and PCM without a display
+        run: cargo clippy --locked --workspace --all-targets --no-default-features --features outputs/hdmi -- -D warnings
+      - run: cargo test --locked --workspace --no-default-features --features outputs/hdmi -- --nocapture
+      - run: cargo test --locked -p outputs --all-features --example sdi_bench -- --nocapture
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace --all-features -- --nocapture
       - name: Exercise capture with a disposable Linux virtual camera

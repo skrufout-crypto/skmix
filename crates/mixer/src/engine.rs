@@ -55,14 +55,6 @@ impl Backend {
             Self::Gpu(gpu) => gpu.upload(slot, frame),
         }
     }
-
-    fn submit(&mut self, job: RenderJob) -> Result<(), MediaError> {
-        match self {
-            Self::Cpu(cpu) => cpu.submit(job),
-            #[cfg(feature = "gpu")]
-            Self::Gpu(gpu) => gpu.submit(job),
-        }
-    }
 }
 
 fn slate_png(path: &Path) -> Result<Option<image::RgbaImage>, MediaError> {
@@ -265,6 +257,25 @@ impl MixerEngine {
         self.fps
     }
 
+    /// Handles for surface configuration before starting the clock. The
+    /// textures contain valid program pixels only after the first submission.
+    #[cfg(feature = "gpu")]
+    #[must_use]
+    pub fn initial_views(&self) -> Option<crate::gpu::GpuViews> {
+        let Backend::Gpu(gpu) = &self.backend else {
+            return None;
+        };
+        Some(gpu.views(RenderJob {
+            program: self.program,
+            slates: self.metrics.slates,
+            fps: self.fps,
+            instant: Instant::now(),
+            pts: Pts90k(0),
+            sequence: 0,
+            uyvy: self.uyvy,
+        }))
+    }
+
     #[cfg(feature = "gpu")]
     #[must_use]
     pub fn views(&self) -> Option<crate::gpu::GpuViews> {
@@ -372,6 +383,15 @@ impl MixerEngine {
         tick: ClockTick,
         inputs: &[InputReceiver; 4],
     ) -> Result<Option<RenderJob>, MediaError> {
+        self.render_for(tick, inputs, true)
+    }
+
+    pub(super) fn render_for(
+        &mut self,
+        tick: ClockTick,
+        inputs: &[InputReceiver; 4],
+        nv12: bool,
+    ) -> Result<Option<RenderJob>, MediaError> {
         let capacity = if matches!(self.backend, Backend::Cpu(_)) {
             1
         } else {
@@ -394,7 +414,26 @@ impl MixerEngine {
             uyvy: self.uyvy,
             fps: self.fps,
         };
-        match self.backend.submit(job) {
+        let result = match &mut self.backend {
+            Backend::Cpu(cpu) => {
+                if !nv12 && !job.uyvy {
+                    return Err(MediaError::UnsupportedFormat);
+                }
+                cpu.submit(job)
+            }
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(gpu) => {
+                let readback = nv12 || job.uyvy;
+                let submitted = gpu.submit_for(job, readback);
+                if submitted.is_ok() && readback {
+                    // UYVY is the second plane in the combined packed buffer.
+                    self.metrics.nv12_readbacks += 1;
+                    self.metrics.uyvy_readbacks += u64::from(job.uyvy);
+                }
+                submitted
+            }
+        };
+        match result {
             Ok(()) => {
                 self.pending += 1;
                 self.last_job = Some(job);
@@ -419,7 +458,14 @@ impl MixerEngine {
         let result = match &mut self.backend {
             Backend::Cpu(cpu) => cpu.poll(&self.pools),
             #[cfg(feature = "gpu")]
-            Backend::Gpu(gpu) => gpu.poll(&self.pools),
+            Backend::Gpu(gpu) => {
+                let frame = gpu.poll(&self.pools);
+                if matches!(frame, Ok(None)) {
+                    // A views-only submission can retire without a host frame.
+                    self.pending = gpu.pending();
+                }
+                frame
+            }
         };
         match result {
             Ok(Some(frame)) => {

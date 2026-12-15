@@ -27,6 +27,32 @@ typedef struct {
     char serial[128];
 } SkConfig;
 
+/* Playback handles are thread-affine. Open, schedule, poll and close on the
+ * same OS worker. A successful open must be paired with exactly one close.
+ * The handle is consumed even when close reports an error.
+ *
+ * schedule borrows 1080 rows of video (at least 3840/5120 bytes per row)
+ * and 48000/fps stereo sample frames of signed 32-bit interleaved PCM.
+ * The shim copies both before returning. Output channels above L/R are
+ * silent. age_ns is the elapsed time since the mixer tick, measured at
+ * submission. Playback starts automatically after preroll submissions.
+ *
+ * poll(0) is observational. poll(1) also advances a mock by one MasterClock
+ * period once started. Real hardware ignores advance and requires ppm=0.
+ * In the accelerated mock, video may be null to simulate a DMA transfer.
+ */
+typedef struct {
+    SkConfig device;
+    uint32_t fps, preroll, audio_channels;
+    int32_t mock_ppm;
+} SkOutputConfig;
+
+typedef struct {
+    uint64_t scheduled, completed, underruns, late, dropped;
+    uint64_t latency_ns, max_latency_ns;
+    uint32_t buffered_video, buffered_audio, started;
+} SkOutputStats;
+
 /* Valid only during the callback. Positive strides. Video absence and
  * signal loss are different: no_signal=1 means SDI unlocked; a null video
  * pointer with no_signal=0 may carry standalone audio. PCM is little-endian,
@@ -44,6 +70,25 @@ typedef struct {
     void (*elapsed)(void *user, uint64_t nanos); /* optional duration observer */
 } SkSink;
 #ifdef __cplusplus
+}
+
+inline bool sk_valid_output(const SkOutputConfig &config) noexcept {
+    return (config.fps == 25 || config.fps == 30 || config.fps == 50 || config.fps == 60) &&
+           config.preroll >= 2 && config.preroll <= 5 && config.device.pixel_format <= SKMIX_V210 &&
+           (config.audio_channels == 2 || config.audio_channels == 8);
+}
+
+inline uint32_t sk_row_bytes(const SkOutputConfig &config) noexcept {
+    return config.device.pixel_format == SKMIX_UYVY ? 3840 : 5120;
+}
+
+inline void sk_copy_pcm(int32_t *target, const int32_t *stereo, uint32_t count,
+                        uint32_t channels) noexcept {
+    for (uint32_t i = 0; i < count; ++i) {
+        *target++ = *stereo++;
+        *target++ = *stereo++;
+        for (uint32_t c = 2; c < channels; ++c) *target++ = 0;
+    }
 }
 #endif
 #endif

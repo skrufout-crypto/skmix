@@ -9,6 +9,8 @@ use skmix_core::{
 };
 
 pub mod cpu;
+mod demand;
+pub use demand::{UyvyDemand, UyvyLease};
 mod engine;
 mod session;
 pub use engine::{BackendChoice, MixerEngine};

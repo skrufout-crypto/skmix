@@ -15,6 +15,14 @@ int32_t skmix_aja_enumerate(SkDevice *out, uint32_t capacity, uint32_t *count, S
  * index. Callbacks run on this thread and never outlive this function. */
 int32_t skmix_aja_run(const SkConfig *config, const SkSink *sink, SkError *error);
 
+/* See skmix_sdi.h for playback data layout and ownership. */
+int32_t skmix_aja_output_open(const SkOutputConfig *config, void **handle, SkError *error);
+int32_t skmix_aja_output_schedule(void *handle, const uint8_t *video, uint32_t stride,
+                                    const int32_t *stereo, uint32_t audio_frames,
+                                    uint64_t age_ns, SkError *error);
+int32_t skmix_aja_output_poll(void *handle, uint32_t advance, SkOutputStats *stats, SkError *error);
+int32_t skmix_aja_output_close(void *handle, SkError *error);
+
 #ifdef __cplusplus
 }
 #endif

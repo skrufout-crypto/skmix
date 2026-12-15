@@ -14,9 +14,13 @@ int32_t skmix_decklink_enumerate(SkDevice *out, uint32_t capacity,
 /* The calling worker owns the session. All frame borrows end before return. */
 int32_t skmix_decklink_run(const SkConfig *config, const SkSink *sink, SkError *error);
 
-/* A future playback API will use a separate opaque handle. It can reuse
- * the enumerated persistent ID without exposing vendor types or input state. */
-typedef struct SkDeckLinkOutput SkDeckLinkOutput;
+/* See skmix_sdi.h for playback data layout and ownership. */
+int32_t skmix_decklink_output_open(const SkOutputConfig *config, void **handle, SkError *error);
+int32_t skmix_decklink_output_schedule(void *handle, const uint8_t *video, uint32_t stride,
+                                    const int32_t *stereo, uint32_t audio_frames,
+                                    uint64_t age_ns, SkError *error);
+int32_t skmix_decklink_output_poll(void *handle, uint32_t advance, SkOutputStats *stats, SkError *error);
+int32_t skmix_decklink_output_close(void *handle, SkError *error);
 
 #ifdef __cplusplus
 }

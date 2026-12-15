@@ -1,4 +1,16 @@
 fn main() {
+    // Match the native build in inputs. The mock clock is never exposed
+    // to the hardware integration tests.
+    for (name, variable) in [
+        ("decklink", "DECKLINK_SDK_DIR"),
+        ("aja", "AJA_NTV2_SDK_DIR"),
+    ] {
+        println!("cargo:rustc-check-cfg=cfg({name}_output_mock)");
+        println!("cargo:rerun-if-env-changed={variable}");
+        if std::env::var_os(variable).is_none() {
+            println!("cargo:rustc-cfg={name}_output_mock");
+        }
+    }
     #[cfg(feature = "srt")]
     build_srt();
 }

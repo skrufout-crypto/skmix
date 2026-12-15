@@ -142,6 +142,15 @@ pub struct EncodeHandle {
     lanes: [Arc<Lane>; 2],
 }
 impl EncodeHandle {
+    /// A GPU viewport needs a packed host frame only when an encoding lane
+    /// has an active consumer. Conservatively keep it during startup.
+    #[must_use]
+    pub fn needs_video(&self) -> bool {
+        self.lanes
+            .iter()
+            .any(|lane| lane.tx.try_read().is_none_or(|tx| tx.is_some()))
+    }
+
     fn submit(
         &self,
         mut send: impl FnMut(&Lane) -> Result<(), MediaError>,

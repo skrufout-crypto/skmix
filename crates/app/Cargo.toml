@@ -11,6 +11,7 @@ workspace = true
 [features]
 default = []
 ndi = ["inputs/ndi", "outputs/ndi"]
+hdmi = ["outputs/hdmi"]
 srt = ["inputs/srt", "outputs/srt"]
 decklink = ["inputs/decklink", "outputs/decklink"]
 aja-ntv2 = ["inputs/aja-ntv2", "outputs/aja-ntv2"]

@@ -21,13 +21,32 @@ ffmpeg = [
     "dep:fs2", "dep:mixer", "dep:libc", "dep:skmix_config", "dep:skmix_core",
     "dep:tracing", "dep:crossbeam-channel", "dep:parking_lot",
 ]
-ndi = ["dep:libloading", "inputs/ndi", "dep:skmix_config", "dep:skmix_core", "dep:crossbeam-channel"]
+ndi = ["dep:mixer", "dep:libloading", "inputs/ndi", "dep:skmix_config", "dep:skmix_core", "dep:crossbeam-channel"]
 srt = ["ffmpeg", "dep:bindgen", "dep:pkg-config", "dep:socket2", "inputs/srt"]
 bench-live = ["ffmpeg", "ndi", "srt", "encode/gpl-codecs", "inputs/ffmpeg", "inputs/ndi", "mixer/gpu"]
-decklink = []
-aja-ntv2 = []
+decklink = ["dep:inputs", "inputs/decklink", "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel"]
+aja-ntv2 = ["dep:inputs", "inputs/aja-ntv2", "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel"]
+hdmi = [
+    "dep:wgpu", "dep:winit", "dep:cpal", "dep:pollster", "dep:crossbeam-queue", "mixer/gpu",
+    "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel",
+]
+
+[[example]]
+name = "sdi_bench"
+required-features = ["decklink", "bench-live"]
+
+[[example]]
+name = "hdmi_bench"
+required-features = ["hdmi"]
 
 [dependencies]
+inputs = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
+wgpu = { version = "24", optional = true }
+winit = { version = "0.30", optional = true }
+cpal = { version = "=0.15.3", optional = true }
+pollster = { version = "0.4", optional = true }
+crossbeam-queue = { workspace = true, optional = true }
 skmix_core = { workspace = true, optional = true }
 skmix_config = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }

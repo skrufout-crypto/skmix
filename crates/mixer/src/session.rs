@@ -28,6 +28,15 @@ pub trait MixerSink: Send {
     fn wants_uyvy(&self) -> Option<bool> {
         None
     }
+    /// GPU-only sinks can skip both packing and the host transfer when no
+    /// downstream raw consumer is subscribed. Existing sinks keep NV12.
+    fn wants_nv12(&self) -> bool {
+        true
+    }
+    /// Ask the session to use idle time for early delivery to a scheduled output.
+    fn early_delivery(&self) -> bool {
+        false
+    }
     fn tick(&mut self, _tick: ClockTick, _job: Option<RenderJob>, _snapshot: &TelemetrySnapshot) {}
     /// Cut notification at the clock boundary. The aliases can be bound now;
     /// submit sampling work in `views()`, after this tick's GPU uploads.
@@ -47,6 +56,7 @@ pub struct MixerSession {
     cpu_time: Window,
     jitter: Window,
     started: Option<Instant>,
+    delivered_audio: Option<skmix_core::Pts90k>,
 }
 
 impl MixerSession {
@@ -107,6 +117,7 @@ impl MixerSession {
             cpu_time: Window::new(),
             jitter: Window::new(),
             started: None,
+            delivered_audio: None,
         })
     }
 
@@ -150,10 +161,18 @@ impl MixerSession {
     }
 
     fn collect(&mut self, sink: &mut impl MixerSink) -> Result<(), MediaError> {
-        while let Some(frame) = self.engine.poll()? {
-            sink.video(frame);
+        // A views-only slot retires without a ProgramFrame. Continue draining
+        // ready slots after a delayed poll, but never spin on pending work.
+        while self.engine.pending() != 0 {
+            let before = self.engine.pending();
+            if let Some(frame) = self.engine.poll()? {
+                sink.video(frame);
+            } else if before == self.engine.pending() {
+                break;
+            }
         }
         for frame in self.audio.output().try_iter() {
+            self.delivered_audio = Some(frame.pts);
             sink.audio(frame);
         }
         Ok(())
@@ -188,7 +207,9 @@ impl MixerSession {
         if let Some(enabled) = sink.wants_uyvy() {
             self.engine.set_uyvy(enabled);
         }
-        let job = self.engine.render(tick, &self.inputs)?;
+        let job = self
+            .engine
+            .render_for(tick, &self.inputs, sink.wants_nv12())?;
         self.audio
             .tick(tick, self.engine.metrics().slates.map(|lost| !lost))?;
         #[cfg(feature = "gpu")]
@@ -198,6 +219,19 @@ impl MixerSession {
         let snapshot = self.snapshot(tick, clock_stats, start);
         sink.tick(tick, job, &snapshot);
         self.telemetry.publish(snapshot);
+        // Retire the staging slot before the next tick for timed playout.
+        // Always reserve the rest of the period for the clock. Each poll is
+        // nonblocking and a missing PCM block cannot delay subsequent ticks.
+        if sink.early_delivery() {
+            let until = tick.target_instant + Duration::from_millis(9);
+            while Instant::now() < until {
+                self.collect(sink)?;
+                if self.engine.pending() == 0 && self.delivered_audio == Some(tick.pts) {
+                    break;
+                }
+                thread::sleep(Duration::from_micros(250));
+            }
+        }
         Ok(())
     }
 

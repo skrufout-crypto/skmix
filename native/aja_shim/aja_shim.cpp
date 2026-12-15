@@ -12,6 +12,7 @@
 #include <cstring>
 #include <exception>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -71,7 +72,7 @@ UWord channels(CNTV2Card &card) {
     return std::min({f.GetNumVideoInputs(), f.GetNumFrameStores(), f.GetNumAudioSystems()});
 }
 
-void open(CNTV2Card &card, const SkConfig &config) {
+void open(CNTV2Card &card, const SkConfig &config, bool playback = false) {
     if (!config.serial[0]) {
         check(config.index < card.MaxNumDevices() && card.Open(UWord(config.index)) &&
               supported(card.GetDeviceID()), "Corvid not found at device index", SKMIX_UNAVAILABLE);
@@ -88,7 +89,10 @@ void open(CNTV2Card &card, const SkConfig &config) {
         check(card.IsOpen(), "Corvid serial not present", SKMIX_UNAVAILABLE);
     }
     check(card.IsDeviceReady(), "Corvid is not ready", SKMIX_UNAVAILABLE);
-    check(config.channel <= channels(card), "No independent SDI store for this channel", SKMIX_INVALID);
+    auto &features = card.features();
+    const auto count = playback ? std::min({features.GetNumVideoOutputs(), features.GetNumFrameStores(),
+                                           features.GetNumAudioSystems()}) : channels(card);
+    check(config.channel <= count, "No independent SDI store for this channel", SKMIX_INVALID);
 }
 
 // Only configuration and teardown take this lock. Include channels waiting
@@ -103,27 +107,29 @@ struct Board {
 std::mutex board_mutex;
 std::map<UWord, Board> boards;
 
-class Capture {
+// Input and output use a single reservation table, including the time
+// between configuring a channel and starting its AutoCirculate engine.
+class Channel {
+protected:
     CNTV2Card card;
-    const SkConfig &config;
-    const SkSink &sink;
+    const SkConfig config;
     const NTV2Channel channel;
     const NTV2AudioSystem audio_system;
     const NTV2FrameBufferFormat pixels;
     const uint32_t bit;
     bool claimed = false, exclusive = false, subscribed = false, circulating = false;
-    bool lost = false;
-    bool was_enabled = false, restore_channel = false, restore_tx = false;
-    bool restore_route = false;
-    NTV2OutputXptID saved_route = NTV2_XptBlack;
-    NTV2Mode saved_mode = NTV2_MODE_INVALID;
-    NTV2Buffer video, audio;
-    AUTOCIRCULATE_TRANSFER transfer;
     AUTOCIRCULATE_STATUS status;
-    SkFrame frame{};
     static constexpr ULWord signature = 0x534b4d58; // SKMX
 
-    void claim() {
+    explicit Channel(const SkConfig &cfg)
+        : config(cfg), channel(NTV2Channel(cfg.channel - 1)),
+          audio_system(NTV2ChannelToAudioSystem(channel)),
+          pixels(cfg.pixel_format == SKMIX_V210 ? NTV2_FBF_10BIT_YCBCR : NTV2_FBF_8BIT_YCBCR),
+          bit(1u << (cfg.channel - 1)) {}
+    Channel(const Channel &) = delete;
+    Channel &operator=(const Channel &) = delete;
+
+    void claim(bool playback = false) {
         std::lock_guard<std::mutex> lock(board_mutex);
         auto &features = card.features();
         const bool multi = config.multi_format != 0;
@@ -138,6 +144,22 @@ class Capture {
             if (status.IsStopped()) continue;
             check(i != UWord(channel) && status.GetAudioSystem() != audio_system,
                   "Frame store or audio system already in use", SKMIX_BUSY);
+            // A capture on a different frame store can still be connected
+            // to the physical input we would switch to transmit mode.
+            if (playback) {
+                NTV2OutputXptID source;
+                if (status.IsInput()) {
+                    check(card.GetConnectedOutput(GetFrameStoreInputXptFromChannel(NTV2Channel(i)), source),
+                          "Cannot inspect active input route", SKMIX_BUSY);
+                    check(source != GetSDIInputOutputXptFromChannel(channel),
+                          "SDI connector feeds an active capture", SKMIX_BUSY);
+                } else {
+                    check(card.GetConnectedOutput(GetSDIOutputInputXpt(channel), source),
+                          "Cannot inspect active output route", SKMIX_BUSY);
+                    check(source != GetFrameStoreOutputXptFromChannel(NTV2Channel(i)),
+                          "SDI connector carries another output", SKMIX_BUSY);
+                }
+            }
             shared = true;
         }
         bool current_multi = false;
@@ -170,6 +192,42 @@ class Capture {
             board.changed_multi = true;
         }
     }
+
+    void release() {
+        if (!claimed && !exclusive) return;
+        std::lock_guard<std::mutex> lock(board_mutex);
+        if (claimed) {
+            auto iter = boards.find(card.GetIndexNumber());
+            auto &board = iter->second;
+            board.mask &= ~bit;
+            if (!board.mask) {
+                const Board saved = board;
+                boards.erase(iter);
+                bool idle = true;
+                for (UWord i = 0; i < card.features().GetNumFrameStores() && idle; ++i)
+                    idle = card.AutoCirculateGetStatus(NTV2Channel(i), status) && status.IsStopped();
+                if (idle && saved.changed_multi) card.SetMultiFormatMode(saved.saved_multi);
+                if (idle && saved.changed_task) card.SetTaskMode(saved.saved_task);
+            }
+        }
+        if (exclusive) card.ReleaseStreamForApplication(signature, int32_t(AJAProcess::GetPid()));
+    }
+
+    ~Channel() noexcept {
+        try { release(); } catch (...) {}
+    }
+};
+
+class Capture : private Channel {
+    const SkSink &sink;
+    bool lost = false;
+    bool was_enabled = false, restore_channel = false, restore_tx = false;
+    bool restore_route = false;
+    NTV2OutputXptID saved_route = NTV2_XptBlack;
+    NTV2Mode saved_mode = NTV2_MODE_INVALID;
+    NTV2Buffer video, audio;
+    AUTOCIRCULATE_TRANSFER transfer;
+    SkFrame frame{};
 
     void configure() {
         // Preallocate page-aligned DMA storage for the largest supported raster
@@ -280,32 +338,8 @@ class Capture {
         lost = true;
     }
 
-    void release() {
-        if (!claimed && !exclusive) return;
-        std::lock_guard<std::mutex> lock(board_mutex);
-        if (claimed) {
-            auto iter = boards.find(card.GetIndexNumber());
-            auto &board = iter->second;
-            board.mask &= ~bit;
-            if (!board.mask) {
-                const Board saved = board;
-                boards.erase(iter);
-                bool idle = true;
-                for (UWord i = 0; i < card.features().GetNumFrameStores() && idle; ++i)
-                    idle = card.AutoCirculateGetStatus(NTV2Channel(i), status) && status.IsStopped();
-                if (idle && saved.changed_multi) card.SetMultiFormatMode(saved.saved_multi);
-                if (idle && saved.changed_task) card.SetTaskMode(saved.saved_task);
-            }
-        }
-        if (exclusive) card.ReleaseStreamForApplication(signature, int32_t(AJAProcess::GetPid()));
-    }
-
 public:
-    Capture(const SkConfig &cfg, const SkSink &callbacks)
-        : config(cfg), sink(callbacks), channel(NTV2Channel(cfg.channel - 1)),
-          audio_system(NTV2ChannelToAudioSystem(channel)),
-          pixels(cfg.pixel_format == SKMIX_V210 ? NTV2_FBF_10BIT_YCBCR : NTV2_FBF_8BIT_YCBCR),
-          bit(1u << (cfg.channel - 1)) {}
+    Capture(const SkConfig &cfg, const SkSink &callbacks) : Channel(cfg), sink(callbacks) {}
     Capture(const Capture &) = delete;
     Capture &operator=(const Capture &) = delete;
 
@@ -320,7 +354,6 @@ public:
                 if (!was_enabled) card.DisableChannel(channel);
             }
         } catch (...) {}
-        try { release(); } catch (...) {}
     }
 
     void run() {
@@ -404,5 +437,236 @@ extern "C" int32_t skmix_aja_run(const SkConfig *config, const SkSink *sink, SkE
               (config->pixel_format == SKMIX_UYVY || config->pixel_format == SKMIX_V210),
               "Invalid Corvid channel or pixel format", SKMIX_INVALID);
         if (!sink->should_stop(sink->user)) Capture(*config, *sink).run();
+    });
+}
+
+namespace {
+
+NTV2VideoFormat output_format(uint32_t fps) {
+    switch (fps) {
+    case 25: return NTV2_FORMAT_1080p_2500;
+    case 30: return NTV2_FORMAT_1080p_3000;
+    case 50: return NTV2_FORMAT_1080p_5000_A;
+    case 60: return NTV2_FORMAT_1080p_6000_A;
+    default: throw Failure{SKMIX_INVALID, "Unsupported Corvid output rate"};
+    }
+}
+
+class Playback : private Channel {
+    const SkOutputConfig settings;
+    const NTV2VideoFormat format;
+    NTV2Buffer video, audio;
+    AUTOCIRCULATE_TRANSFER transfer;
+    uint64_t scheduled = 0;
+    bool started = false, restore = false, restore_tx = false;
+    // The Corvid DMA layout uses eight 32-bit words even for a stereo mix.
+    static constexpr uint32_t audio_width = 8;
+    struct {
+        NTV2OutputXptID route;
+        NTV2Mode mode;
+        NTV2Standard standard;
+        NTV2VideoFormat format;
+        NTV2FrameBufferFormat pixels;
+        NTV2VANCMode vanc;
+        NTV2AudioSystem embedder;
+        NTV2AudioRate rate;
+        NTV2AudioBufferSize size;
+        NTV2AudioLoopBack loop;
+        ULWord channels;
+        bool enabled, audio_enabled, tx;
+    } saved{};
+
+    void save_state() {
+        bool capturing = false, playing = false;
+        check(card.IsAudioInputRunning(audio_system, capturing) &&
+              card.IsAudioOutputRunning(audio_system, playing),
+              "Cannot verify Corvid audio system availability", SKMIX_BUSY);
+        check(!capturing && !playing, "Corvid audio system is in use", SKMIX_BUSY);
+        check(card.GetConnectedOutput(GetSDIOutputInputXpt(channel), saved.route) &&
+              card.GetSDIOutputStandard(UWord(channel), saved.standard) &&
+              card.IsChannelEnabled(channel, saved.enabled) && card.GetMode(channel, saved.mode) &&
+              card.GetVideoFormat(saved.format, channel) &&
+              card.GetFrameBufferFormat(channel, saved.pixels) &&
+              card.GetVANCMode(saved.vanc, channel) &&
+              card.GetSDIOutputAudioSystem(channel, saved.embedder) &&
+              card.GetSDIOutputAudioEnabled(channel, saved.audio_enabled) &&
+              card.GetNumberAudioChannels(saved.channels, audio_system) &&
+              card.GetAudioRate(saved.rate, audio_system) &&
+              card.GetAudioBufferSize(saved.size, audio_system) &&
+              card.GetAudioLoopBack(saved.loop, audio_system) &&
+              (!card.features().HasBiDirectionalSDI() || card.GetSDITransmitEnable(channel, saved.tx)),
+              "Cannot save Corvid output configuration");
+        restore = true;
+    }
+
+    void route() {
+        check(card.EnableChannel(channel) && card.SetMode(channel, NTV2_MODE_DISPLAY, false) &&
+              card.SetVideoFormat(format, false, false, channel) &&
+              card.SetVANCMode(NTV2_VANCMODE_OFF, channel) &&
+              card.SetFrameBufferFormat(channel, pixels, false),
+              "Cannot configure Corvid output frame store");
+        check(card.SetNumberAudioChannels(audio_width, audio_system) &&
+              card.SetAudioRate(NTV2_AUDIO_48K, audio_system) &&
+              card.SetAudioBufferSize(NTV2_AUDIO_BUFFER_SIZE_4MB, audio_system) &&
+              card.SetAudioLoopBack(NTV2_AUDIO_LOOPBACK_OFF, audio_system) &&
+              card.SetSDIOutputAudioSystem(channel, audio_system) &&
+              card.SetSDIOutputAudioEnabled(channel, true),
+              "Cannot configure Corvid embedded audio");
+        // Configure only the selected destination. In particular do not clear
+        // routing, change the reference, or gang any adjacent frame stores.
+        if (card.features().HasBiDirectionalSDI() && !saved.tx) {
+            check(card.SetSDITransmitEnable(channel, true), "Cannot select SDI transmit mode");
+            restore_tx = true;
+        }
+        check(card.Connect(GetSDIOutputInputXpt(channel), GetFrameStoreOutputXptFromChannel(channel)) &&
+              card.SetSDIOutputStandard(UWord(channel), GetNTV2StandardFromVideoFormat(format)),
+              "Cannot connect frame store to SDI output");
+    }
+
+    void buffers() {
+        const NTV2FormatDescriptor raster(format, pixels, NTV2_VANCMODE_OFF);
+        const uint32_t bytes = sk_row_bytes(settings) * 1080;
+        const uint32_t pcm = (48000 / settings.fps) * audio_width * 4;
+        check(raster.IsValid() && raster.GetBytesPerRow() == sk_row_bytes(settings) &&
+              raster.GetTotalBytes() == bytes, "Unexpected Corvid playback stride", SKMIX_INVALID);
+        check(video.Allocate(bytes, true) && audio.Allocate(pcm, true) &&
+              transfer.SetVideoBuffer(static_cast<ULWord *>(video.GetHostPointer()), bytes) &&
+              transfer.SetAudioBuffer(static_cast<ULWord *>(audio.GetHostPointer()), pcm),
+              "Cannot allocate page-aligned Corvid playback buffers");
+    }
+
+public:
+    explicit Playback(const SkOutputConfig &cfg)
+        : Channel(cfg.device), settings(cfg), format(output_format(cfg.fps)) {}
+
+    void enable() {
+        open(card, config, true);
+        auto &f = card.features();
+        check(f.CanDoVideoFormat(format) && f.CanDoFrameBufferFormat(pixels) &&
+              f.GetMaxAudioChannels() >= audio_width, "Unsupported Corvid SDI format", SKMIX_INVALID);
+        buffers();
+        claim(true);
+        save_state();
+        route();
+        check(card.EnableOutputInterrupt(channel) && card.SubscribeOutputVerticalEvent(channel),
+              "Cannot subscribe to Corvid output vertical event");
+        subscribed = true;
+        // A count without an explicit frame range lets the SDK allocate
+        // *free* board memory. Leave room for both a repeat and DMA.
+        check(card.AutoCirculateInitForOutput(channel, UWord(settings.preroll + 3), audio_system, 0),
+              "Cannot allocate Corvid output ring");
+        circulating = true;
+    }
+
+    void schedule(const uint8_t *src, uint32_t stride, const int32_t *stereo, uint32_t count) {
+        const uint32_t row = sk_row_bytes(settings);
+        check(src && stride >= row && stereo && count == 48000 / settings.fps,
+              "Invalid Corvid video frame or stereo PCM block", SKMIX_INVALID);
+        check(card.AutoCirculateGetStatus(channel, status) && status.CanAcceptMoreOutputFrames(),
+              "Corvid output ring unavailable or full");
+        auto *dst = static_cast<uint8_t *>(video.GetHostPointer());
+        if (stride == row) {
+            std::memcpy(dst, src, size_t(row) * 1080);
+        } else {
+            for (size_t y = 0; y < 1080; ++y)
+                std::memcpy(dst + y * row, src + y * stride, row);
+        }
+        sk_copy_pcm(static_cast<int32_t *>(audio.GetHostPointer()), stereo, count, audio_width);
+        // Video and embedded audio have one DMA submission and one lifetime.
+        check(card.AutoCirculateTransfer(channel, transfer), "Corvid output DMA failed");
+        if (++scheduled == settings.preroll) {
+            check(card.AutoCirculateStart(channel), "Cannot start Corvid playback");
+            started = true;
+        }
+    }
+
+    SkOutputStats snapshot() {
+        check(card.AutoCirculateGetStatus(channel, status) && !status.IsStopped(),
+              "Cannot read active Corvid output status");
+        SkOutputStats result{};
+        result.scheduled = scheduled;
+        result.started = started;
+        result.completed = status.GetProcessedFrameCount();
+        result.underruns = result.dropped = status.GetDroppedFrameCount();
+        result.buffered_video = started ? status.GetBufferLevel() : uint32_t(scheduled);
+        // AutoCirculate has a single packet ring for video + PCM. There is
+        // no independent audio depth or completion callback timestamp here.
+        result.buffered_audio = result.buffered_video * (48000 / settings.fps);
+        return result;
+    }
+
+    bool shutdown() noexcept {
+        bool ok = true;
+        auto attempt = [&](auto action) {
+            try { if (!action()) ok = false; }
+            catch (...) { ok = false; }
+        };
+        if (circulating) {
+            attempt([&] { return card.AutoCirculateStop(channel, true); });
+            circulating = false;
+        }
+        if (subscribed) {
+            attempt([&] { return card.UnsubscribeOutputVerticalEvent(channel); });
+            subscribed = false;
+        }
+        if (restore) {
+            restore = false;
+            if (restore_tx) attempt([&] { return card.SetSDITransmitEnable(channel, false); });
+            attempt([&] { return card.Connect(GetSDIOutputInputXpt(channel), saved.route); });
+            attempt([&] { return card.SetSDIOutputStandard(UWord(channel), saved.standard); });
+            attempt([&] { return card.SetSDIOutputAudioSystem(channel, saved.embedder); });
+            attempt([&] { return card.SetSDIOutputAudioEnabled(channel, saved.audio_enabled); });
+            attempt([&] { return card.SetAudioLoopBack(saved.loop, audio_system); });
+            attempt([&] { return card.SetAudioBufferSize(saved.size, audio_system); });
+            attempt([&] { return card.SetAudioRate(saved.rate, audio_system); });
+            attempt([&] { return card.SetNumberAudioChannels(saved.channels, audio_system); });
+            attempt([&] { return card.SetMode(channel, saved.mode, false); });
+            attempt([&] { return card.SetVideoFormat(saved.format, false, false, channel); });
+            attempt([&] { return card.SetVANCMode(saved.vanc, channel); });
+            attempt([&] { return card.SetFrameBufferFormat(channel, saved.pixels, false); });
+            if (!saved.enabled) attempt([&] { return card.DisableChannel(channel); });
+        }
+        return ok;
+    }
+
+    ~Playback() { shutdown(); }
+};
+
+} // namespace
+
+extern "C" int32_t skmix_aja_output_open(const SkOutputConfig *config, void **handle, SkError *error) {
+    return boundary(error, [&] {
+        if (handle) *handle = nullptr;
+        check(config && handle && sk_valid_output(*config) && !config->mock_ppm &&
+              config->device.channel >= 1 && config->device.channel <= 8 &&
+              config->device.multi_format == 1, "Expected independent Corvid multi-format channel",
+              SKMIX_INVALID);
+        auto playback = std::make_unique<Playback>(*config);
+        playback->enable();
+        *handle = playback.release();
+    });
+}
+
+extern "C" int32_t skmix_aja_output_schedule(
+    void *handle, const uint8_t *video, uint32_t stride, const int32_t *stereo,
+    uint32_t audio_frames, uint64_t, SkError *error) {
+    return boundary(error, [&] {
+        check(handle, "Missing Corvid playback session", SKMIX_INVALID);
+        static_cast<Playback *>(handle)->schedule(video, stride, stereo, audio_frames);
+    });
+}
+
+extern "C" int32_t skmix_aja_output_poll(void *handle, uint32_t advance,
+                                        SkOutputStats *stats, SkError *error) {
+    return boundary(error, [&] {
+        check(handle && stats && advance <= 1, "Invalid Corvid poll", SKMIX_INVALID);
+        *stats = static_cast<Playback *>(handle)->snapshot();
+    });
+}
+
+extern "C" int32_t skmix_aja_output_close(void *handle, SkError *error) {
+    return boundary(error, [&] {
+        std::unique_ptr<Playback> playback(static_cast<Playback *>(handle));
+        if (playback) check(playback->shutdown(), "Cannot cleanly disable Corvid playback");
     });
 }

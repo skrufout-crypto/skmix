@@ -40,6 +40,10 @@ python scripts/check_inputs_ffi.py
 
 В тестах ядра есть два 15-секундных прогона часов и 15-секундная имитация четырёх входов. Локальные метрики создаются в `artifacts/debug/`. CI проверяет Windows и Ubuntu, а также совместимость с Rust 1.82. [Приёмочные тесты release и контракты ядра](docs/core_contracts.md) описывают точность, аллокации и бюджет памяти.
 
+### Аппаратные выходы Этапа 7
+
+[Выходы SDI и HDMI](docs/sdi_hdmi_output.md) подключаются к Program через флаги `decklink`, `aja-ntv2` и `hdmi`. Перед включением SDI проверьте доступность порта и согласуйте маршрут. Расширение HDMI использует окно общего цикла winit. Запуск отдельных тестовых окон и измерение возврата по счётчику кадров описаны в руководстве.
+
 ### Аппаратные входы Этапа 4
 
 [Подготовка SDK, схемы коммутации и протокол стенда](docs/capture_hardware.md). Здесь перечислены команды отдельных проверок. Последняя требует установленных библиотек FFmpeg и системных компонентов захвата.
@@ -77,11 +81,11 @@ git hook run pre-commit
 
 - `core` экспортирует библиотеку `skmix_core`. В ней находятся идентификаторы, медиаформаты, часы, буферы и контракты потоков.
 - `config` экспортирует `skmix_config`. Схема TOML и JSON использует `ChannelId`, `FrameRate`, `OutputId` из ядра.
-- `app` связывает CLI, конфигурацию и журналирование. Флаги `ndi`, `srt`, `decklink`, `aja-ntv2` передаются в `inputs` и `outputs`, `capture` — в `inputs`, `gpl-codecs` — в `encode`.
+- `app` связывает CLI, конфигурацию и журналирование. Флаги `ndi`, `srt`, `decklink`, `aja-ntv2` передаются в `inputs` и `outputs`, `capture` — в `inputs`, `hdmi` — в `outputs`, `gpl-codecs` — в `encode`.
 - `inputs::from_channel_config` создаёт вход из полной конфигурации канала, включая `audio_channel_pair`. Для `inputs::from_config` достаточно конфигурации источника, стереопара по умолчанию — 0.
 - `mixer` использует DX12 или Vulkan через wgpu. Без флага `gpu` работает CPU-бэкенд. `audio` поддерживает AFV и внешний вход через `cpal`. Для сборки с `cpal` в Ubuntu установите `libasound2-dev` и `pkg-config`.
 - `encode` формирует H.264 + AAC. `outputs::live::Broadcast` управляет выходами и возвращает `ProgramSink` для микшера. Операторский экран `ui` запланирован на Этап 8.
 
-В `core`, `config`, `audio`, `mixer`, `ui` и `app` сохраняется безусловный `forbid(unsafe_code)`. В `inputs` действует `deny(unsafe_code)` с локальными разрешениями в `src/ffi/ffmpeg`, `src/ffi/ndi`, `src/ffi/srt`, `src/ffi/decklink`, `src/ffi/aja`, `src/capture/media_foundation` и `src/capture/v4l2`. CI проверяет расположение блоков и пояснения `// SAFETY:`. В `encode` разрешение ограничено `src/ffi/ffmpeg`, в `outputs` оно действует в `src/ffi/ffmpeg`, `src/ffi/srt` и `src/ffi/ndi`. Публичный API адаптеров безопасен.
+В `core`, `config`, `audio`, `mixer`, `ui` и `app` сохраняется безусловный `forbid(unsafe_code)`. В `inputs` действует `deny(unsafe_code)` с локальными разрешениями в `src/ffi/ffmpeg`, `src/ffi/ndi`, `src/ffi/srt`, `src/ffi/decklink`, `src/ffi/aja`, `src/capture/media_foundation` и `src/capture/v4l2`. CI проверяет расположение блоков и пояснения `// SAFETY:`. В `encode` разрешение ограничено `src/ffi/ffmpeg`, в `outputs` оно действует в `src/ffi/ffmpeg`, `src/ffi/srt`, `src/ffi/ndi`, `src/ffi/decklink` и `src/ffi/aja`. Публичный API адаптеров безопасен.
 
 [Схема сессии](docs/config_schema.md) · [Подготовка SDK и C ABI](docs/sdk_setup.md) · [1080p50](configs/default_sports_1080p50.toml) · [1080p60](configs/default_sports_1080p60.toml)

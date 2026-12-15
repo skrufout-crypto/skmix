@@ -1,6 +1,10 @@
 //! Control plane for a live session. Pass the single returned sink to the
 //! mixer thread. Device opens, joins and telemetry collection stay on the
 //! controller thread. Every consumer has its own queue.
+#[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+use crate::sdi_out::{SdiOutput, SdiStats};
+#[cfg(feature = "ndi")]
+use crate::{NdiOutput, NdiStats};
 use crate::{OutputStats, OutputWorker};
 use encode::{EncodeHandle, EncodePipeline, EncodeStats, EncoderStats};
 use mixer::{MixerSink, ProgramFrame};
@@ -10,106 +14,75 @@ use skmix_core::{
     OutputMetrics, OutputStatus, RecordingMetrics, TelemetrySnapshot, TransportMetrics,
 };
 use std::time::{Duration, Instant};
-#[cfg(feature = "ndi")]
-use {
-    crate::{NdiOutput, NdiStats},
-    parking_lot::Mutex,
-    skmix_core::VideoFrame,
-    std::{
-        collections::VecDeque,
-        sync::{
-            atomic::{AtomicBool, AtomicU64, Ordering},
-            Arc,
-        },
-    },
-};
+#[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
+#[path = "live_raw.rs"]
+mod raw;
+#[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
+use raw::{RawControl, RawSink};
+
+#[cfg(all(test, feature = "ndi", feature = "decklink", decklink_output_mock))]
+#[path = "live_shared_test.rs"]
+mod shared_test;
 
 const PACKET_SLOTS: usize = 180;
 const STOP_BUDGET: Duration = Duration::from_millis(485);
 
-#[cfg(feature = "ndi")]
-#[derive(Default)]
-struct Raw {
-    sender: Mutex<Option<NdiOutput>>,
-    active: AtomicBool,
-    unmatched: AtomicU64,
-}
-
-/// Only this half runs in the hot path. The two queues match asynchronous
-/// readbacks to audio by timestamp and bound leases even on a missing lane.
+/// Only this half runs in the hot path. Pairing of raw tracks is shared
+/// across all uncompressed consumers, separately from the packet encoder.
 pub struct ProgramSink {
     encoder: EncodeHandle,
-    #[cfg(feature = "ndi")]
-    raw: Arc<Raw>,
-    #[cfg(feature = "ndi")]
-    video: VecDeque<VideoFrame>,
-    #[cfg(feature = "ndi")]
-    audio: VecDeque<AudioFrame>,
+    #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
+    raw: RawSink,
+    #[cfg(feature = "hdmi")]
+    hdmi: Option<crate::hdmi_out::HdmiFeed>,
 }
 
-#[cfg(feature = "ndi")]
+#[cfg(feature = "hdmi")]
 impl ProgramSink {
-    fn pair(&mut self) {
-        while let (Some(video), Some(audio)) = (self.video.front(), self.audio.front()) {
-            match video.pts.0.cmp(&audio.pts.0) {
-                std::cmp::Ordering::Equal => {
-                    let sender = self.raw.sender.lock();
-                    if let Some(output) = sender.as_ref() {
-                        // Failures are accounted for in the NDI sender.
-                        let _ = output.try_submit(video, audio);
-                    }
-                    self.video.pop_front();
-                    self.audio.pop_front();
-                    continue;
-                }
-                std::cmp::Ordering::Less => {
-                    self.video.pop_front();
-                }
-                std::cmp::Ordering::Greater => {
-                    self.audio.pop_front();
-                }
-            }
-            self.raw.unmatched.fetch_add(1, Ordering::Relaxed);
-        }
-        if self.video.len() >= 8 {
-            self.video.pop_front();
-            self.raw.unmatched.fetch_add(1, Ordering::Relaxed);
-        }
-        if self.audio.len() >= 8 {
-            self.audio.pop_front();
-            self.raw.unmatched.fetch_add(1, Ordering::Relaxed);
-        }
+    /// The window and the event loop stay on the application thread.
+    pub fn set_hdmi(&mut self, feed: Option<crate::hdmi_out::HdmiFeed>) {
+        self.hdmi = feed;
     }
 }
 
 impl MixerSink for ProgramSink {
+    #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+    fn early_delivery(&self) -> bool {
+        self.raw.scheduled()
+    }
+
+    #[cfg(feature = "hdmi")]
+    fn wants_nv12(&self) -> bool {
+        self.hdmi.is_none() || self.encoder.needs_video()
+    }
+
     fn wants_uyvy(&self) -> Option<bool> {
-        #[cfg(feature = "ndi")]
-        return Some(self.raw.active.load(Ordering::Acquire));
-        #[cfg(not(feature = "ndi"))]
+        #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
+        return Some(self.raw.active());
+        #[cfg(not(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2")))]
         Some(false)
     }
 
     fn video(&mut self, frame: ProgramFrame) {
         let _ = self.encoder.try_video(&frame.nv12);
-        #[cfg(feature = "ndi")]
-        if self.raw.active.load(Ordering::Acquire) {
-            if let Some(uyvy) = frame.uyvy {
-                self.video.push_back(uyvy);
-                self.pair();
-            }
-        } else {
-            self.video.clear();
-            self.audio.clear();
-        }
+        #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
+        self.raw.video(frame.uyvy);
     }
 
     fn audio(&mut self, frame: AudioFrame) {
         let _ = self.encoder.try_audio(&frame);
-        #[cfg(feature = "ndi")]
-        if self.raw.active.load(Ordering::Acquire) {
-            self.audio.push_back(frame);
-            self.pair();
+        #[cfg(feature = "hdmi")]
+        if let Some(feed) = &self.hdmi {
+            let _ = feed.submit_audio(&frame);
+        }
+        #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
+        self.raw.audio(frame);
+    }
+
+    #[cfg(feature = "hdmi")]
+    fn views(&mut self, views: mixer::GpuViews) {
+        if let Some(feed) = &self.hdmi {
+            feed.submit_views(views);
         }
     }
 }
@@ -125,8 +98,12 @@ pub struct Broadcast {
     // cleanup can take one second even with zero connected sockets.
     #[cfg(feature = "srt")]
     runtime: Option<crate::srt_out::SrtRuntime>,
-    #[cfg(feature = "ndi")]
-    raw: Arc<Raw>,
+    #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
+    raw: RawControl,
+    #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+    fps: skmix_core::FrameRate,
+    #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+    last_sdi: SdiStats,
     #[cfg(feature = "ndi")]
     last_ndi: NdiStats,
     stopped: bool,
@@ -140,16 +117,14 @@ impl Broadcast {
     pub fn new(cfg: &AppConfig) -> Result<(Self, ProgramSink), MediaError> {
         let encoders =
             EncodePipeline::new(&cfg.encode, cfg.project.fps, cfg.audio.aac_bitrate_kbps)?;
-        #[cfg(feature = "ndi")]
-        let raw = Arc::new(Raw::default());
+        #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
+        let (raw, consumer) = RawControl::new();
         let sink = ProgramSink {
             encoder: encoders.handle(),
-            #[cfg(feature = "ndi")]
-            raw: raw.clone(),
-            #[cfg(feature = "ndi")]
-            video: VecDeque::with_capacity(8),
-            #[cfg(feature = "ndi")]
-            audio: VecDeque::with_capacity(8),
+            #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
+            raw: consumer,
+            #[cfg(feature = "hdmi")]
+            hdmi: None,
         };
         Ok((
             Self {
@@ -159,8 +134,12 @@ impl Broadcast {
                 last: std::array::from_fn(|_| None),
                 #[cfg(feature = "srt")]
                 runtime: None,
-                #[cfg(feature = "ndi")]
+                #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
                 raw,
+                #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+                fps: cfg.project.fps,
+                #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+                last_sdi: SdiStats::default(),
                 #[cfg(feature = "ndi")]
                 last_ndi: NdiStats::default(),
                 stopped: false,
@@ -173,7 +152,7 @@ impl Broadcast {
     /// Each destination is attempted even if another cannot start.
     pub fn start_enabled(&mut self) -> Result<(), MediaError> {
         let mut result = Ok(());
-        for id in OutputId::ALL.into_iter().take(5) {
+        for id in OutputId::ALL.into_iter().take(6) {
             if self.cfg.enabled(id) {
                 result = result.and(self.start(id));
             }
@@ -189,11 +168,18 @@ impl Broadcast {
         }
         #[cfg(feature = "ndi")]
         if id == OutputId::Ndi {
-            if !self.raw.active.load(Ordering::Acquire) {
-                let output = NdiOutput::start(&self.cfg.ndi)?;
-                *self.raw.sender.lock() = Some(output);
-                self.raw.unmatched.store(0, Ordering::Relaxed);
-                self.raw.active.store(true, Ordering::Release);
+            if self.raw.ndi.read().is_none() {
+                let output = NdiOutput::start_with_demand(&self.cfg.ndi, &self.raw.demand)?;
+                self.raw.ndi.reset(output);
+            }
+            return Ok(());
+        }
+        #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+        if id == OutputId::Sdi {
+            if self.raw.sdi.read().is_none() {
+                let output =
+                    SdiOutput::start_with_demand(&self.cfg.sdi, self.fps, &self.raw.demand)?;
+                self.raw.sdi.reset(output);
             }
             return Ok(());
         }
@@ -259,11 +245,24 @@ impl Broadcast {
     pub fn ndi(&self) -> NdiStats {
         let mut stats = self
             .raw
-            .sender
-            .lock()
+            .ndi
+            .read()
             .as_ref()
             .map_or(self.last_ndi, NdiOutput::stats);
-        stats.dropped += self.raw.unmatched.load(Ordering::Relaxed);
+        stats.dropped += self.raw.ndi.misses();
+        stats
+    }
+
+    #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+    #[must_use]
+    pub fn sdi(&self) -> SdiStats {
+        let mut stats = self
+            .raw
+            .sdi
+            .read()
+            .as_ref()
+            .map_or(self.last_sdi, SdiOutput::stats);
+        stats.dropped += self.raw.sdi.misses();
         stats
     }
 
@@ -332,7 +331,7 @@ impl Broadcast {
         {
             let n = self.ndi();
             snapshot.outputs[OutputId::Ndi.index()] = (
-                if self.raw.active.load(Ordering::Acquire) {
+                if self.raw.ndi.read().is_some() {
                     OutputStatus::Running
                 } else {
                     OutputStatus::Stopped
@@ -346,6 +345,8 @@ impl Broadcast {
                 },
             );
         }
+        #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+        self.raw.write_sdi(snapshot, self.sdi());
         if let Some(id) = network_idr {
             self.encoders.request_keyframe_for(id)?;
         }
@@ -366,11 +367,19 @@ impl Broadcast {
     pub fn stop_output(&mut self, id: OutputId) -> Result<(), MediaError> {
         #[cfg(feature = "ndi")]
         if id == OutputId::Ndi {
-            self.raw.active.store(false, Ordering::Release);
-            let output = self.raw.sender.lock().take();
+            let output = self.raw.ndi.take();
             if let Some(mut worker) = output {
                 let result = worker.stop();
                 self.last_ndi = worker.stats();
+                return result;
+            }
+            return Ok(());
+        }
+        #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+        if id == OutputId::Sdi {
+            if let Some(mut out) = self.raw.sdi.take() {
+                let result = out.stop();
+                self.last_sdi = out.stats();
                 return result;
             }
             return Ok(());
@@ -402,9 +411,8 @@ impl Broadcast {
             let mut joins = Vec::new();
             #[cfg(feature = "ndi")]
             {
-                self.raw.active.store(false, Ordering::Release);
                 let last = &mut self.last_ndi;
-                let output = self.raw.sender.lock().take();
+                let output = self.raw.ndi.take();
                 if let Some(mut out) = output {
                     joins.push(scope.spawn(move || {
                         let stop = out.stop_until(deadline);
@@ -412,6 +420,15 @@ impl Broadcast {
                         stop
                     }));
                 }
+            }
+            #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+            if let Some(mut out) = self.raw.sdi.take() {
+                let last = &mut self.last_sdi;
+                joins.push(scope.spawn(move || {
+                    let result = out.stop();
+                    *last = out.stats();
+                    result
+                }));
             }
             let mut result = self.encoders.stop();
             tracing::debug!(
