@@ -14,22 +14,39 @@ pub(super) struct Stream {
     audio_seq: u64,
     next_video: i64,
     next_audio: i64,
+    video_remainder: i64,
+    audio_remainder: i64,
+    min_video: i64,
+    min_audio: i64,
 }
 
 impl Stream {
     pub(super) fn reset(&mut self) {
         self.epoch = None;
         self.last = None;
+        self.video_remainder = 0;
+        self.audio_remainder = 0;
     }
 
-    fn timestamp(&mut self, raw: i64, next: i64) -> Pts90k {
+    fn timestamp(&mut self, raw: i64, next: i64, minimum: i64) -> Pts90k {
         if raw < 0 {
             return Pts90k(next);
         }
         let (base, start) = *self
             .epoch
             .get_or_insert((raw, self.next_video.max(self.next_audio)));
-        Pts90k(start.saturating_add(raw.saturating_sub(base)).max(next))
+        Pts90k(start.saturating_add(raw.saturating_sub(base)).max(minimum))
+    }
+
+    fn video_time(&mut self, raw: i64, num: i64, den: i64) -> Pts90k {
+        // A 59.94 Hz source alternates 1501 and 1502 ticks. A rounded
+        // nominal period must never be a lower bound for real timestamps.
+        let pts = self.timestamp(raw, self.next_video, self.min_video);
+        self.min_video = pts.0.saturating_add(1);
+        let total = 90_000 * den + self.video_remainder;
+        self.next_video = pts.0.saturating_add((total / num).max(1));
+        self.video_remainder = total % num;
+        pts
     }
 
     pub(super) fn video(
@@ -71,8 +88,7 @@ impl Stream {
                 session.metrics.gaps.fetch_add(gaps.unsigned_abs(), Relaxed);
             }
         }
-        let pts = self.timestamp(f.video_pts, self.next_video);
-        self.next_video = pts.0.saturating_add(duration);
+        let pts = self.video_time(f.video_pts, i64::from(f.fps_num), i64::from(f.fps_den));
         self.last = Some((now, f.video_pts, format));
         let layout = format.compute_layout(BUFFER_ALIGNMENT)?;
         let stride = f.stride as usize;
@@ -92,6 +108,7 @@ impl Stream {
                 available,
             },
         )?;
+        let copying = Instant::now();
         if stride == layout.strides[0] && stride == width {
             dst.copy_from_slice(src);
         } else {
@@ -103,6 +120,7 @@ impl Stream {
                 to[width..].fill(0);
             }
         }
+        Session::time_phase(copying, &session.metrics.copy);
         let frame = VideoFrame::new(
             lease.into_shared(),
             format,
@@ -131,11 +149,9 @@ impl Stream {
         }
         let step = f.audio_bits as usize / 8;
         let offset = session.pair * 2 * step;
-        let mut pts = self.timestamp(f.audio_pts, self.next_audio);
+        let mut pts = self.timestamp(f.audio_pts, self.next_audio, self.min_audio);
         // DMA may batch multiple audio periods. Split to fit the 1920-sample
-        // pool preset and derive all timestamps from the same first sample.
-        let first = pts.0;
-        let mut consumed = 0_i64;
+        // pool preset and carry the fractional 90 kHz tick between blocks.
         for chunk in pcm.chunks(channels * step * 1920) {
             let mut lease = session
                 .pools
@@ -177,11 +193,37 @@ impl Stream {
                 self.audio_seq,
             )?;
             self.audio_seq += 1;
-            consumed += i64::try_from(samples).map_err(|_| MediaError::SizeOverflow)?;
-            self.next_audio = first.saturating_add(consumed * 15 / 8);
+            self.min_audio = pts.0.saturating_add(1);
+            let ticks = i64::try_from(samples).map_err(|_| MediaError::SizeOverflow)? * 15
+                + self.audio_remainder;
+            self.next_audio = pts.0.saturating_add(ticks / 8);
+            self.audio_remainder = ticks % 8;
             pts = Pts90k(self.next_audio);
             session.sender.try_push_audio(audio)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_fractional_rate_with_and_without_hardware_timestamps() {
+        let mut stamped = Stream::default();
+        let mut synthesized = Stream::default();
+        for n in 0..=54_000 {
+            let expected = n * 3003 / 2;
+            assert_eq!(
+                stamped.video_time(900_000 + expected, 60_000, 1001),
+                Pts90k(expected)
+            );
+            assert_eq!(synthesized.video_time(-1, 60_000, 1001), Pts90k(expected));
+        }
+        let next = stamped.next_video;
+        stamped.reset();
+        assert_eq!(stamped.video_time(0, 25, 1), Pts90k(next));
+        assert_eq!(stamped.video_time(3600, 25, 1), Pts90k(next + 3600));
     }
 }

@@ -118,6 +118,20 @@ fn audio_pair_selection_interleaves_and_preserves_sample_clock() {
     ));
 }
 
+#[test]
+fn pcm_discontinuity_respects_elapsed_time_and_previous_end() {
+    let (sender, rx) = InputSender::new(4);
+    let mut output = Output::new(sender, pools(), 0);
+    let origin = output.origin;
+    output.audio(&[0.0; 4], 2).unwrap();
+    output.reset_audio_clock(origin);
+    output.audio(&[0.0; 4], 2).unwrap();
+    output.reset_audio_clock(origin + Duration::from_secs(2));
+    output.audio(&[0.0; 4], 2).unwrap();
+    let packets: Vec<_> = rx.audio.try_iter().map(|f| (f.sequence, f.pts.0)).collect();
+    assert_eq!(packets, [(0, 0), (1, 3), (2, 180_000)]);
+}
+
 struct FakeCamera {
     closed: Arc<AtomicUsize>,
     sent: bool,

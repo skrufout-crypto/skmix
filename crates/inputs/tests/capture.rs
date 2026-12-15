@@ -298,6 +298,7 @@ fn capture_live() {
     counts.ready(&input, &rx, &cfg);
     let start = Instant::now();
     let seconds = u64::from(number("SKMIX_CAPTURE_SECONDS", 600));
+    assert!(seconds > 0);
     let baseline = monitor.sample();
     let initial_frames = counts.video;
     println!("active_baseline={baseline:?}");
@@ -314,10 +315,12 @@ fn capture_live() {
                 "unexpected loss"
             );
         }
+        let elapsed = start.elapsed().as_secs_f64();
         let resources = monitor.sample();
         growth = resources.rss_bytes - baseline.rss_bytes;
         let fresh = counts.video - initial_frames;
-        println!("seconds={end} fresh_frames={fresh} video={} audio={} samples={} peak={} max_skew_ticks={} slot={} audio_drops={} rss_growth={growth} {resources:?}",
+        let fps = f64::from(u32::try_from(fresh).unwrap()) / elapsed;
+        println!("seconds={end} elapsed={elapsed:.3} fresh_frames={fresh} fps={fps:.3} video={} audio={} samples={} peak={} max_skew_ticks={} slot={} audio_drops={} rss_growth={growth} {resources:?}",
             counts.video, counts.audio, counts.samples, counts.peak, counts.max_skew, rx.video.stats().overwritten_drops, rx.audio_drops());
     }
     let drops = rx.video.stats().overwritten_drops + rx.audio_drops();

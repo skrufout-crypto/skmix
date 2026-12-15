@@ -9,6 +9,7 @@ mod tests;
 use std::{
     ptr, slice,
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
         Arc, OnceLock,
     },
@@ -24,12 +25,13 @@ use windows::{
             IMFMediaType, IMFSample, IMFSourceReader, IMFSourceReaderCallback,
             IMFSourceReaderCallback_Impl, MFCreateAttributes, MFCreateSourceReaderFromMediaSource,
             MFShutdown, MFStartup, MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_YUY2,
-            MFSTARTUP_FULL, MF_E_NO_MORE_TYPES, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-            MF_MT_FRAME_SIZE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
-            MF_READWRITE_DISABLE_CONVERTERS, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-            MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
-            MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED, MF_SOURCE_READER_ASYNC_CALLBACK,
-            MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
+            MFSTARTUP_FULL, MF_E_INVALIDMEDIATYPE, MF_E_INVALIDTYPE, MF_E_NO_MORE_TYPES,
+            MF_E_TOPO_CODEC_NOT_FOUND, MF_E_UNSUPPORTED_FORMAT, MF_E_UNSUPPORTED_RATE,
+            MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_SUBTYPE,
+            MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_READWRITE_DISABLE_CONVERTERS,
+            MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+            MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
+            MF_SOURCE_READER_ASYNC_CALLBACK, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
         },
         System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
     },
@@ -150,6 +152,27 @@ struct Callback {
     tx: SyncSender<Message>,
     mode: Arc<OnceLock<Mode>>,
     pool: FramePool,
+    failed: Arc<AtomicBool>,
+}
+
+impl Callback {
+    fn message(&self, status: HRESULT, flags: u32, sample: Option<&IMFSample>) -> Message {
+        let terminal = MF_SOURCE_READERF_ENDOFSTREAM.0
+            | MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0
+            | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0;
+        if flags & MF_SOURCE_READERF_ERROR.0.unsigned_abs() != 0 {
+            // MF forbids further reader calls, including Flush. Publish this
+            // before sending the error, even if stop has closed the channel.
+            self.failed.store(true, Ordering::Release);
+            Err(MediaError::DeviceUnavailable)
+        } else if status.is_err() || flags & terminal.unsigned_abs() != 0 {
+            Err(MediaError::SignalLost)
+        } else if let (Some(mode), Some(sample)) = (self.mode.get(), sample) {
+            copy_sample(sample, *mode, &self.pool).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 impl IMFSourceReaderCallback_Impl for Callback_Impl {
@@ -161,17 +184,7 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
         _: i64,
         sample: Option<&IMFSample>,
     ) -> windows_core::Result<()> {
-        let fatal = MF_SOURCE_READERF_ERROR.0
-            | MF_SOURCE_READERF_ENDOFSTREAM.0
-            | MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0
-            | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0;
-        let result = if status.is_err() || flags & fatal.unsigned_abs() != 0 {
-            Err(MediaError::SignalLost)
-        } else if let (Some(mode), Some(sample)) = (self.mode.get(), sample) {
-            copy_sample(sample, *mode, &self.pool).map(Some)
-        } else {
-            Ok(None)
-        };
+        let result = self.message(status, flags, sample);
         // One outstanding request. A closed receiver means stop or reconnect.
         let _ = self.tx.try_send(result);
         Ok(())
@@ -263,6 +276,17 @@ fn parse(config: &CaptureConfig, native: &IMFMediaType) -> Option<Mode> {
     Some(mode)
 }
 
+fn unsupported_mode(code: HRESULT) -> bool {
+    matches!(
+        code,
+        MF_E_INVALIDMEDIATYPE
+            | MF_E_INVALIDTYPE
+            | MF_E_TOPO_CODEC_NOT_FOUND
+            | MF_E_UNSUPPORTED_FORMAT
+            | MF_E_UNSUPPORTED_RATE
+    )
+}
+
 fn negotiate(reader: &IMFSourceReader, config: &CaptureConfig) -> Result<Mode, MediaError> {
     let mut candidates = Vec::new();
     let mut available = Vec::new();
@@ -279,6 +303,9 @@ fn negotiate(reader: &IMFSourceReader, config: &CaptureConfig) -> Result<Mode, M
         }
         available.push(native);
     }
+    if available.is_empty() {
+        return Err(MediaError::DeviceUnavailable);
+    }
     for &wanted in CaptureFormat::order(config.preferred_format) {
         for (mode, native) in &candidates {
             if mode.transport != wanted {
@@ -287,8 +314,11 @@ fn negotiate(reader: &IMFSourceReader, config: &CaptureConfig) -> Result<Mode, M
             // SAFETY: The exact native descriptor belongs to this stream.
             // No read is outstanding while selecting and checking the mode.
             let current = unsafe {
-                if reader.SetCurrentMediaType(VIDEO, None, native).is_err() {
-                    continue;
+                if let Err(error) = reader.SetCurrentMediaType(VIDEO, None, native) {
+                    if unsupported_mode(error.code()) {
+                        continue;
+                    }
+                    return Err(unavailable(error));
                 }
                 reader.GetCurrentMediaType(VIDEO).map_err(unavailable)?
             };
@@ -326,6 +356,7 @@ fn negotiate(reader: &IMFSourceReader, config: &CaptureConfig) -> Result<Mode, M
 
 struct Connection {
     reader: Option<IMFSourceReader>,
+    failed: Arc<AtomicBool>,
     rx: Receiver<Message>,
     audio: Option<audio::Capture>,
     mode: Mode,
@@ -339,10 +370,12 @@ impl Drop for Connection {
             return;
         };
         let start = Instant::now();
-        // SAFETY: Async Flush cancels the one pending read. Callback state is
-        // owned by MF, contains no reader pointer and can outlive this channel.
-        unsafe {
-            let _ = reader.Flush(VIDEO);
+        if !self.failed.load(Ordering::Acquire) {
+            // SAFETY: Async Flush cancels the one pending read. Callback state is
+            // owned by MF, contains no reader pointer and can outlive this channel.
+            unsafe {
+                let _ = reader.Flush(VIDEO);
+            }
         }
         let flushed = Instant::now();
         drop(reader);
@@ -368,6 +401,11 @@ impl Session for Connection {
             Err(RecvTimeoutError::Timeout) => return Ok(None),
             Err(RecvTimeoutError::Disconnected) => return Err(MediaError::DeviceUnavailable),
         };
+        // A pool miss is local to this frame. Terminal MF events instead
+        // release the reader and let the worker reopen the device.
+        if !matches!(result, Ok(_) | Err(MediaError::PoolExhausted)) {
+            return result;
+        }
         let reader = self.reader.as_ref().ok_or(MediaError::Disconnected)?;
         // SAFETY: The previous request completed. Asynchronous mode requires
         // null outputs and delivers one event through the retained callback.
@@ -387,10 +425,12 @@ fn connect(
     let attrs = attributes()?;
     let (tx, rx) = mpsc::sync_channel(1);
     let selected = Arc::new(OnceLock::new());
+    let failed = Arc::new(AtomicBool::new(false));
     let callback: IMFSourceReaderCallback = Callback {
         tx,
         mode: Arc::clone(&selected),
         pool: pool.clone(),
+        failed: Arc::clone(&failed),
     }
     .into();
     // SAFETY: This worker owns the MTA, activation and attribute store. MF
@@ -412,6 +452,7 @@ fn connect(
     unsafe { reader.ReadSample(VIDEO, 0, None, None, None, None) }.map_err(unavailable)?;
     Ok(Connection {
         reader: Some(reader),
+        failed,
         rx,
         audio,
         mode,

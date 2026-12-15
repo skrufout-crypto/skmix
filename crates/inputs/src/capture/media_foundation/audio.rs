@@ -11,9 +11,10 @@ use windows::{
         },
         Media::Audio::{
             eCapture, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-            MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+            MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+            WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
         },
         System::Com::{
             CoCreateInstance, CoTaskMemFree, StructuredStorage::PropVariantToGUID, CLSCTX_ALL,
@@ -186,6 +187,9 @@ impl Capture {
             }
             if frames == 0 {
                 break;
+            }
+            if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0.unsigned_abs() != 0 {
+                output.reset_audio_clock(std::time::Instant::now());
             }
             let count = frames as usize * self.channels;
             // WASAPI exposes a byte pointer even for float PCM. Check the

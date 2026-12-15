@@ -19,10 +19,17 @@ fn adapter(name: &str, variable: &str, build: fn()) {
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             cpp.flag("/EHsc");
         }
+        // Distinct translation unit names prevent MSVC LNK4255 when both
+        // simulated drivers are bundled into the same Rust static archive.
+        let unit =
+            std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo build directory"))
+                .join(format!("mock_{name}.cpp"));
+        std::fs::write(&unit, "#include \"sdi_mock.cpp\"\n").expect("write mock translation unit");
         cpp.cpp(true)
             .std("c++17")
             .define(format!("SKMIX_{}", name.to_uppercase()).as_str(), None)
-            .file("../../native/sdi_mock.cpp")
+            .include("../../native")
+            .file(unit)
             .compile(&format!("skmix_{name}_mock"));
     }
 }

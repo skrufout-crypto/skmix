@@ -54,10 +54,45 @@ pub(super) fn enumerate() -> Result<Vec<CaptureDevice>, MediaError> {
     Ok(list)
 }
 
+// Only an unsupported ioctl or parameter is a reason to try another mode.
+// In particular EBUSY, ENODEV and EIO must reach the reconnect loop.
+fn candidate<T>(result: io::Result<T>) -> Result<Option<T>, MediaError> {
+    match result {
+        Ok(item) => Ok(Some(item)),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTTY | libc::ENOTSUP)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err(MediaError::DeviceUnavailable),
+    }
+}
+
+#[test]
+fn transient_errors_during_negotiation_are_retried() {
+    for code in [libc::ENODEV, libc::EIO, libc::EBUSY] {
+        assert!(matches!(
+            candidate::<()>(Err(io::Error::from_raw_os_error(code))),
+            Err(MediaError::DeviceUnavailable)
+        ));
+    }
+    assert!(matches!(
+        candidate::<()>(Err(io::Error::from_raw_os_error(libc::EINVAL))),
+        Ok(None)
+    ));
+}
+
 fn negotiate(device: &Device, config: &CaptureConfig) -> Result<Mode, MediaError> {
     let supported = device
         .enum_formats()
         .map_err(|_| MediaError::DeviceUnavailable)?;
+    // v4l 0.14 returns an empty list if even the first ENUM_FMT fails.
+    if supported.is_empty() {
+        return Err(MediaError::DeviceUnavailable);
+    }
     for &transport in CaptureFormat::order(config.preferred_format) {
         let code = FourCC::new(match transport {
             CaptureFormat::Nv12 => b"NV12",
@@ -68,18 +103,20 @@ fn negotiate(device: &Device, config: &CaptureConfig) -> Result<Mode, MediaError
             continue;
         }
         let wanted = Format::new(config.width, config.height, code);
-        let Ok(actual) = device.set_format(&wanted) else {
+        let Some(actual) = candidate(device.set_format(&wanted))? else {
             continue;
         };
         if actual.width != config.width || actual.height != config.height || actual.fourcc != code {
             continue;
         }
-        let Ok(params) = device
-            .set_params(&Parameters::with_fps(config.fps))
-            .or_else(|_| device.params())
-        else {
-            continue;
-        };
+        let params =
+            if let Some(value) = candidate(device.set_params(&Parameters::with_fps(config.fps)))? {
+                value
+            } else if let Some(current) = candidate(device.params())? {
+                current
+            } else {
+                continue;
+            };
         let interval = params.interval;
         let fps = f64::from(interval.denominator) / f64::from(interval.numerator);
         if !matches_rate(config.fps, fps) {
@@ -140,6 +177,7 @@ impl Audio {
                     self.pcm
                         .prepare()
                         .map_err(|_| MediaError::DeviceUnavailable)?;
+                    output.reset_audio_clock(std::time::Instant::now());
                     break;
                 }
                 Err(_) => return Err(MediaError::DeviceUnavailable),

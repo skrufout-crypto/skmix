@@ -278,6 +278,26 @@ mod decklink {
     }
 
     #[test]
+    fn undersized_v210_pool_reports_the_required_size() {
+        let mut p = pools();
+        p.video = FramePool::new("incorrect 8-bit preset", 2, 3840 * 1080);
+        let cfg = source(3, None, SdiPixelFormat::V210);
+        let mut input = Input::new_mock(FIRST, p.clone(), &cfg, 0).unwrap();
+        let rx = start(&mut input);
+        let until = Instant::now() + LIMIT;
+        loop {
+            if let InputStatus::Error(message) = rx.status() {
+                assert!(message.contains("5529600"), "{message}");
+                break;
+            }
+            assert!(Instant::now() < until, "unexpected {:?}", rx.status());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(rx.video.stats().pushed, 0);
+        stop(&mut input, &rx, &p);
+    }
+
+    #[test]
     fn subdevices_and_persistent_id_precedence() {
         let list = Input::enumerate().unwrap();
         assert_eq!(list.len(), 12);

@@ -24,6 +24,28 @@ fn command(program: &str) -> Command {
     child
 }
 
+#[test]
+fn terminal_reader_error_disables_flush_and_is_recoverable() {
+    use windows::Win32::Media::MediaFoundation::MF_E_SHUTDOWN;
+    assert!(unsupported_mode(MF_E_INVALIDMEDIATYPE));
+    assert!(!unsupported_mode(MF_E_SHUTDOWN));
+    let (tx, _rx) = mpsc::sync_channel(1);
+    let callback = Callback {
+        tx,
+        mode: Arc::default(),
+        pool: FramePool::new("unused", 1, 8),
+        failed: Arc::default(),
+    };
+    assert!(matches!(callback.message(HRESULT(0), 0, None), Ok(None)));
+    assert!(!callback.failed.load(Ordering::Acquire));
+    let flags = MF_SOURCE_READERF_ERROR.0.unsigned_abs();
+    assert!(matches!(
+        callback.message(MF_E_SHUTDOWN, flags, None),
+        Err(MediaError::DeviceUnavailable)
+    ));
+    assert!(callback.failed.load(Ordering::Acquire));
+}
+
 fn fixture(path: &Path) {
     let status = command("ffmpeg")
         .args([

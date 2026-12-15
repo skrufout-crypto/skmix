@@ -9,7 +9,7 @@ use v4l::{
             VIDIOC_STREAMON,
         },
     },
-    v4l_sys::{v4l2_buffer, v4l2_requestbuffers},
+    v4l_sys::{v4l2_buffer, v4l2_requestbuffers, V4L2_BUF_FLAG_ERROR},
     Device, Memory,
 };
 
@@ -110,24 +110,45 @@ impl Buffers {
         unsafe {
             ioctl(handle.fd(), VIDIOC_DQBUF, (&raw mut buf).cast())?;
         }
-        let Some(mapping) = self.mappings.get(buf.index as usize) else {
-            return Err(io::ErrorKind::InvalidData.into());
-        };
-        let used = buf.bytesused as usize;
-        if used > mapping.size || mapping.address.is_null() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        // SAFETY: This slot is dequeued, has a checked initialized prefix and
-        // cannot be requeued during copy. Its slice cannot escape the closure.
-        let data = unsafe { slice::from_raw_parts(mapping.address, used) };
-        let result = copy(data);
+        let result = payload(&self.mappings, &buf).map(|(mapping, used)| {
+            // SAFETY: This slot is dequeued, has a checked initialized prefix and
+            // cannot be requeued during copy. Its slice cannot escape the closure.
+            let data = unsafe { slice::from_raw_parts(mapping.address, used) };
+            copy(data)
+        });
         // SAFETY: No view of the dequeued slot remains. QBUF returns it
-        // exactly once, including when the copy returned a pool error.
+        // exactly once, including corrupted frames and failed pool acquires.
         unsafe {
             ioctl(handle.fd(), VIDIOC_QBUF, (&raw mut buf).cast())?;
         }
-        Ok(result)
+        result
     }
+}
+
+fn payload<'a>(mappings: &'a [Mapping], buf: &v4l2_buffer) -> io::Result<(&'a Mapping, usize)> {
+    if buf.flags & V4L2_BUF_FLAG_ERROR != 0 {
+        // Ignore even full-sized corrupt payloads without advancing
+        // the watchdog. The caller still owns the slot until QBUF.
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    let Some(mapping) = mappings.get(buf.index as usize) else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    let used = buf.bytesused as usize;
+    if used > mapping.size || mapping.address.is_null() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((mapping, used))
+}
+
+#[test]
+fn corrupt_payload_does_not_count_as_video() {
+    let mut buffer = request(0);
+    buffer.flags = V4L2_BUF_FLAG_ERROR;
+    buffer.bytesused = 1920 * 1080 * 2;
+    assert!(matches!(payload(&[], &buffer), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    buffer.flags = 0;
+    assert!(matches!(payload(&[], &buffer), Err(e) if e.kind() == io::ErrorKind::InvalidData));
 }
 
 impl Drop for Buffers {

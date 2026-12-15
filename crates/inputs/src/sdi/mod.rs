@@ -46,6 +46,9 @@ pub struct SdiStats {
     pub video_gaps: u64,
     pub callbacks_over_2ms: u64,
     pub max_callback_ns: u64,
+    /// Only the pixel copy, excluding pool acquisition and SDK access.
+    pub max_copy_ns: u64,
+    pub max_audio_ns: u64,
     /// Rounded up to the nearest 10 us, saturated at 10 ms.
     pub p99_callback_us: u64,
 }
@@ -58,6 +61,8 @@ struct Counters {
     gaps: AtomicU64,
     over: AtomicU64,
     max: AtomicU64,
+    copy: AtomicU64,
+    audio: AtomicU64,
     histogram: Vec<AtomicU64>,
 }
 impl Counters {
@@ -86,6 +91,8 @@ impl Counters {
             video_gaps: self.gaps.load(Relaxed),
             callbacks_over_2ms: self.over.load(Relaxed),
             max_callback_ns: self.max.load(Relaxed),
+            max_copy_ns: self.copy.load(Relaxed),
+            max_audio_ns: self.audio.load(Relaxed),
             p99_callback_us: p99,
         }
     }
@@ -120,9 +127,11 @@ impl DeviceInput {
                 metrics: observer,
                 stream: Mutex::default(),
                 notices: ArrayQueue::new(8),
+                failure: ArrayQueue::new(1),
                 health: Mutex::new((Instant::now(), None, false)),
             };
-            run(&config, &session)
+            run(&config, &session)?;
+            session.failure.pop().map_or(Ok(()), Err)
         })?;
         self.metrics = metrics;
         Ok(())
@@ -228,10 +237,16 @@ pub(crate) struct Session {
     // worker exclusively handles status locks, including the silent timeout.
     stream: Mutex<transfer::Stream>,
     notices: ArrayQueue<(Instant, Option<VideoFormat>)>,
+    failure: ArrayQueue<MediaError>,
     health: Mutex<(Instant, Option<VideoFormat>, bool)>,
 }
 
 impl Session {
+    fn time_phase(start: Instant, maximum: &AtomicU64) {
+        let value = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        maximum.fetch_max(value, Relaxed);
+    }
+
     pub(crate) fn elapsed(&self, nanos: u64) {
         self.metrics.max.fetch_max(nanos, Relaxed);
         if nanos > 2_000_000 {
@@ -242,10 +257,19 @@ impl Session {
 
     pub(crate) fn invalid(&self) {
         self.metrics.rejected.fetch_add(1, Relaxed);
+        let _ = self.failure.push(MediaError::UnsupportedFormat);
+    }
+
+    fn handle_error(&self, error: MediaError) {
+        // Keep the first permanent error for reporting on the worker. A
+        // temporary shortage of pool buffers must not close the device.
+        if !matches!(error, MediaError::QueueFull | MediaError::PoolExhausted) {
+            let _ = self.failure.push(error);
+        }
     }
 
     pub(crate) fn service(&self) -> bool {
-        if self.stop.is_stopped() {
+        if self.stop.is_stopped() || !self.failure.is_empty() {
             return true;
         }
         let Ok(mut health) = self.health.lock() else {
@@ -289,11 +313,19 @@ impl Session {
                 Ok(format) => {
                     self.notices.force_push((now, Some(format)));
                 }
-                Err(_) => self.invalid(),
+                Err(error) => {
+                    self.metrics.rejected.fetch_add(1, Relaxed);
+                    self.handle_error(error);
+                }
             }
         }
-        if !audio.is_empty() && stream.audio(self, f, audio, now).is_err() {
-            self.metrics.audio_errors.fetch_add(1, Relaxed);
+        if !audio.is_empty() {
+            let started = Instant::now();
+            if let Err(error) = stream.audio(self, f, audio, now) {
+                self.metrics.audio_errors.fetch_add(1, Relaxed);
+                self.handle_error(error);
+            }
+            Self::time_phase(started, &self.metrics.audio);
         }
     }
 }

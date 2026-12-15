@@ -258,5 +258,18 @@ fn bench() {
         );
         assert!(stop_us <= 200_000);
         assert_eq!(in_use, 0);
+        if env::var("SKMIX_SDI_STRICT").as_deref() == Ok("1") {
+            assert!(!mock && seconds >= 900, "use a sustained live source");
+            assert!(r.frames - initial >= seconds * 50 - 1);
+            assert_eq!(r.losses + r.changes, 0);
+            assert_eq!(
+                stats.video_gaps + stats.rejected + slot.overwritten_drops,
+                0
+            );
+            assert!(r.samples > 0);
+            assert_eq!(stats.audio_errors + audio_drops, 0);
+            assert!(high.max(end.rss_bytes) - baseline.rss_bytes <= 10 * 1024 * 1024);
+            assert_eq!(stats.callbacks_over_2ms, 0);
+        }
     }
 }

@@ -371,6 +371,14 @@ impl Output {
             .unwrap_or(i64::MAX)
     }
 
+    fn reset_audio_clock(&mut self, now: Instant) {
+        // After device loss or an audio overrun there may be an unmeasured
+        // gap. Keep both that gap and the end of the last published packet.
+        let previous_end = self.audio_origin + self.audio_count * 15 / 8;
+        self.audio_origin = self.ticks(now).max(previous_end);
+        self.audio_count = 0;
+    }
+
     fn stream(&mut self, source: &mut impl Session, stop: &StopToken) -> Result<(), MediaError> {
         let mode = source.mode();
         let mut decoder = if mode.transport == CaptureFormat::Mjpeg {
@@ -379,10 +387,7 @@ impl Output {
             None
         };
         let mut last_packet = Instant::now();
-        self.audio_origin = self
-            .ticks(last_packet)
-            .max(self.audio_origin + self.audio_count * 15 / 8);
-        self.audio_count = 0;
+        self.reset_audio_clock(last_packet);
         let mut active = false;
         while !stop.is_stopped() {
             if last_packet.elapsed() >= SIGNAL_LOSS_TIMEOUT {
