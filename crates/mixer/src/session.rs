@@ -223,7 +223,8 @@ impl MixerSession {
         // Always reserve the rest of the period for the clock. Each poll is
         // nonblocking and a missing PCM block cannot delay subsequent ticks.
         if sink.early_delivery() {
-            let until = tick.target_instant + Duration::from_millis(9);
+            let budget_ns = self.engine.fps().frame_duration_ns() * 3 / 4;
+            let until = tick.target_instant + Duration::from_nanos(budget_ns);
             while Instant::now() < until {
                 self.collect(sink)?;
                 if self.engine.pending() == 0 && self.delivered_audio == Some(tick.pts) {

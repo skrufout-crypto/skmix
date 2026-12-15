@@ -104,6 +104,7 @@ impl Picture<'_> {
 pub(super) struct Scheduler {
     pub(super) stats: SdiStats,
     target: u32,
+    pcm_clock: bool,
     previous: Vec<i32>,
     blended: Vec<i32>,
     skipped: bool,
@@ -114,6 +115,7 @@ impl Scheduler {
         Self {
             stats: SdiStats::default(),
             target: cfg.preroll,
+            pcm_clock: cfg.has_pcm_clock(),
             previous: vec![0; cfg.samples() * 2],
             blended: vec![0; cfg.samples() * 2],
             skipped: false,
@@ -145,14 +147,28 @@ impl Scheduler {
         }
     }
 
-    fn needs_repeat(&self, before: &Counters) -> bool {
+    fn needs_repeat(&self, before: &Counters, age_ns: u64) -> bool {
+        if before.started == 0 {
+            return false;
+        }
+        let block = (self.previous.len() / 2) as u64;
+        let pcm = u64::from(before.buffered_audio);
+        if self.pcm_clock && self.target == 3 && matches!(before.buffered_video, 1 | 2) {
+            // Project the remaining PCM back to the Program tick. A single
+            // late GPU readback can temporarily lower the depth by one even
+            // with healthy clocks. Cap the credit at one frame. Keep at least
+            // 3/4 frame for DMA and restore depth before the next long tick.
+            let elapsed = (age_ns.saturating_mul(48_000) / 1_000_000_000).min(block);
+            if before.buffered_video == 1 && (pcm * 4 < 3 * block || elapsed * 4 < 3 * block) {
+                return true;
+            }
+            return (pcm + elapsed) * 4 <= 7 * block;
+        }
         // At the minimum preroll the final video frame may already be on
         // the wire. Use the PCM phase to correct *before* running out of DMA
         // time. Integer-depth boards report a full block and never enter it.
-        let low_pcm = self.target == 2
-            && before.buffered_video == 1
-            && (before.buffered_audio as usize) * 3 < self.previous.len() / 2;
-        before.started != 0 && (before.buffered_video < self.target - 1 || low_pcm)
+        let low_pcm = self.target == 2 && before.buffered_video == 1 && pcm * 3 < block;
+        before.buffered_video < self.target - 1 || low_pcm
     }
 
     fn submit(
@@ -176,8 +192,8 @@ impl Scheduler {
             self.observe(&before);
             return Ok(());
         }
-        let repeat = self.needs_repeat(&before);
         let age = u64::try_from(picture.tick.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let repeat = self.needs_repeat(&before, age);
         self.stats.max_submit_age_ns = self.stats.max_submit_age_ns.max(age);
         for (i, threshold) in [5_000_000, 10_000_000, 15_000_000].into_iter().enumerate() {
             self.stats.submit_age_over[i] += u64::from(age > threshold);

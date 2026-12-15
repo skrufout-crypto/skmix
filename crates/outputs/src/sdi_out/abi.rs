@@ -105,6 +105,12 @@ impl Config {
         (48_000 / self.fps) as usize
     }
 
+    pub(super) fn has_pcm_clock(&self) -> bool {
+        // DeckLink measures samples independently. NTV2 channels 1..=8
+        // derive the PCM count from the integer video depth.
+        self.device.channel == 0
+    }
+
     // Public frame metadata can be modified. Check both lengths against the
     // device's *actual* configuration immediately before crossing the ABI.
     pub(crate) fn check_buffers(

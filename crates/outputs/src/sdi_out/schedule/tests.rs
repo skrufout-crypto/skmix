@@ -89,11 +89,11 @@ mod mock {
             buffered_audio: 266,
             ..Counters::default()
         };
-        assert!(!s.needs_repeat(&partial));
+        assert!(!s.needs_repeat(&partial, 0));
         partial.started = 1;
-        assert!(s.needs_repeat(&partial));
+        assert!(s.needs_repeat(&partial, 0));
         partial.buffered_audio = 267;
-        assert_eq!(s.needs_repeat(&partial), cfg.preroll == 3);
+        assert_eq!(s.needs_repeat(&partial, 0), cfg.preroll == 3);
         for ppm in [-60, 60] {
             cfg.mock_ppm = ppm;
             let mut board = cfg.open().unwrap();
@@ -240,6 +240,34 @@ mod mock {
             duplex_mode: skmix_config::DeckLinkDuplex::Half,
             pixel_format: SdiPixelFormat::Uyvy8,
             preroll_frames,
+        }
+    }
+
+    #[cfg(all(feature = "decklink", decklink_output_mock))]
+    #[test]
+    fn decklink_distinguishes_late_readback_from_clock_drift() {
+        let target = decklink(10, None, 3);
+        for fps in FrameRate::ALL {
+            let cfg = Config::new(&target, fps, 2).unwrap();
+            let s = Scheduler::new(&cfg);
+            let block = 48_000 / fps.fps_num();
+            let period = fps.frame_duration_ns() + 1;
+            let mut state = Counters {
+                started: 1,
+                buffered_video: 1,
+                buffered_audio: block - 1,
+                ..Counters::default()
+            };
+            assert!(!s.needs_repeat(&state, period));
+            assert!(s.needs_repeat(&state, 0));
+            state.buffered_audio = 3 * block / 4;
+            assert!(s.needs_repeat(&state, period * 2));
+            state.buffered_video = 2;
+            state.buffered_audio = 7 * block / 4;
+            assert!(s.needs_repeat(&state, 0));
+            assert!(!s.needs_repeat(&state, period / 4));
+            state.buffered_video = 0;
+            assert!(s.needs_repeat(&state, period));
         }
     }
 
