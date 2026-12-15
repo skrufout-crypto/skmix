@@ -1,5 +1,6 @@
 //! One muxer and one interrupt deadline per output. The owner is thread-local.
 mod io;
+mod packet;
 
 use std::{
     ffi::{c_void, CStr, CString},
@@ -18,6 +19,7 @@ use skmix_config::{RecordingContainer, RtmpOutputConfig};
 use skmix_core::{EncodedPacket, MediaError, StreamKind};
 
 use self::io::{Avio, Sink};
+use self::packet::{PacketPools, PADDING};
 
 const CLOCK: av::AVRational = av::AVRational {
     num: 1,
@@ -142,7 +144,7 @@ fn extradata(params: &mut av::AVCodecParameters, data: &[u8]) -> Result<(), Medi
         return Err(MediaError::UnsupportedFormat);
     }
     let size = i32::try_from(data.len()).map_err(|_| MediaError::SizeOverflow)?;
-    let padded = data.len() + av::AV_INPUT_BUFFER_PADDING_SIZE.unsigned_abs() as usize;
+    let padded = data.len() + PADDING;
     // SAFETY: A newly allocated parameter record takes ownership of an
     // av_mallocz block with the full native padding after its initialized data.
     unsafe {
@@ -202,6 +204,7 @@ fn configure(
 pub(crate) struct Muxer {
     ctx: *mut av::AVFormatContext,
     packet: *mut av::AVPacket,
+    buffers: PacketPools,
     deadline: Arc<Deadline>,
     custom: Option<Avio>,
     active: bool,
@@ -240,6 +243,7 @@ impl Muxer {
         let mux = Self {
             ctx,
             packet,
+            buffers: PacketPools::new(),
             deadline,
             custom: None,
             active: false,
@@ -362,6 +366,9 @@ impl Muxer {
 
     pub(crate) fn write(&mut self, packet: &EncodedPacket, origin: i64) -> Result<(), MediaError> {
         let size = i32::try_from(packet.data.len()).map_err(|_| MediaError::SizeOverflow)?;
+        if size >= i32::MAX - av::AV_INPUT_BUFFER_PADDING_SIZE {
+            return Err(MediaError::SizeOverflow);
+        }
         if size <= 0 || packet.pts < packet.dts || packet.duration_90k < 0 {
             return Err(MediaError::UnsupportedFormat);
         }
@@ -377,15 +384,24 @@ impl Muxer {
             .ok_or(MediaError::SizeOverflow)?;
         let index = usize::from(packet.kind == StreamKind::AudioAac);
         self.deadline.arm();
-        // SAFETY: Both streams exist. Each packet receives FFmpeg-owned,
-        // padded storage because a Rust Vec has no guaranteed decoder padding.
-        // The interleaver consumes it on success and failure. Rescaling after
-        // the header respects container-specific time bases and signed DTS.
+        // SAFETY: Both streams exist. A successful pool checkout transfers
+        // one reference to the empty packet. Both allocation paths provide
+        // writable native storage for the payload plus 64 padding bytes.
+        // Clear the padding after every copy, including reuse of a longer
+        // packet. The interleaver consumes the reference on success or error.
         unsafe {
             av::av_packet_unref(self.packet);
-            check(av::av_new_packet(self.packet, size))?;
+            let buf = self.buffers.take(packet.data.len());
+            if buf.is_null() {
+                check(av::av_new_packet(self.packet, size))?;
+            } else {
+                (*self.packet).buf = buf;
+                (*self.packet).data = (*buf).data;
+                (*self.packet).size = size;
+            }
             let out = &mut *self.packet;
             ptr::copy_nonoverlapping(packet.data.as_ptr(), out.data, packet.data.len());
+            ptr::write_bytes(out.data.add(packet.data.len()), 0, PADDING);
             out.stream_index = i32::from(index != 0);
             out.pts = pts;
             out.dts = dts;

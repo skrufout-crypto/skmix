@@ -4,10 +4,11 @@ use skmix_core::{EncodedPacket, MediaError, Pts90k, StreamKind};
 use std::{
     ffi::{CStr, CString},
     ptr,
-    sync::{Arc, Once},
+    sync::Once,
 };
 
 mod audio;
+mod storage;
 mod video;
 
 pub use audio::AudioEncoder;
@@ -19,6 +20,7 @@ struct Codec {
     frame: *mut av::AVFrame,
     packet: *mut av::AVPacket,
     header: Vec<u8>,
+    storage: storage::Payloads,
     output: StreamKind,
     sequence: u64,
     flushed: bool,
@@ -67,6 +69,7 @@ impl Codec {
                 frame: av::av_frame_alloc(),
                 packet: av::av_packet_alloc(),
                 header: Vec::new(),
+                storage: storage::Payloads::default(),
                 output,
                 sequence: 0,
                 flushed: false,
@@ -182,7 +185,8 @@ impl Codec {
             }
             // SAFETY: FFmpeg reports a positive i32 payload length and a
             // non-null pointer. Copy once for all Arc fan-out consumers.
-            let bytes = unsafe { std::slice::from_raw_parts(pkt.data, size) }.to_vec();
+            let payload = unsafe { std::slice::from_raw_parts(pkt.data, size) };
+            let bytes = self.storage.copy(payload);
             let time = |value: i64| {
                 let delta = if self.output == StreamKind::AudioAac {
                     // Convert absolute sample positions once, including
@@ -202,7 +206,7 @@ impl Codec {
                 && video::has_idr(&bytes);
             let packet = EncodedPacket {
                 kind: self.output,
-                data: Arc::new(bytes),
+                data: bytes,
                 pts,
                 dts,
                 duration_90k: multiplier,

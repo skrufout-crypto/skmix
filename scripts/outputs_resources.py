@@ -76,7 +76,7 @@ def observe(pid, path, go):
         if not cycles(handle, ref(ticks)):
             return None
         return (time.perf_counter(), (kernel_time.value + user_time.value) * 1e-7,
-                memory.rss, count.value, ticks.value)
+                memory.rss, count.value, ticks.value, memory.rest[6], memory.faults)
 
     handle = bind(kernel, "OpenProcess", Ptr, U32, U32, U32)(0x100410, 0, pid)
     if not handle:
@@ -99,7 +99,7 @@ def observe(pid, path, go):
         with open(path, "w", encoding="ascii", newline="") as f:
             out = csv.writer(f)
             out.writerow(["second", "elapsed", "rss", "handles", "cpu_pct", "gpu_pct",
-                          "encoder_pct", "engines", "cycles_per_second"])
+                          "encoder_pct", "engines", "cycles_per_second", "private_bytes", "page_faults"])
             while True:
                 idx += 1
                 time.sleep(max(start + idx - .18 - time.perf_counter(), 0))
@@ -113,7 +113,7 @@ def observe(pid, path, go):
                 engines = "|".join(f"{k}={v:.2f}" for k, v in stats.items() if v > 0)
                 out.writerow([idx, round(now[0] - start, 3), now[2], now[3], round(cpu, 4),
                               round(max(stats.values(), default=0), 4), round(enc, 4),
-                              engines, round((now[4] - last[4]) / dt)])
+                              engines, round((now[4] - last[4]) / dt), now[5], now[6]])
                 f.flush()
                 last = now
     finally:
