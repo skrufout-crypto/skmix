@@ -400,6 +400,11 @@ mod tests {
     use skmix_core::FramePool;
     use tracing_subscriber::prelude::*;
 
+    // Both tests can be the first to hit the same process-wide tracing
+    // callsite. Serialize registration against the thread-local subscriber
+    // change so its interest cannot be cached from the other test.
+    static MISSING_PAIR_LOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn both_tracks_share_epoch_and_protect_against_sender_reset() {
         let mut origin = None;
@@ -450,6 +455,7 @@ mod tests {
 
     #[test]
     fn stereo_interleaves_in_pool_sized_chunks_and_mono_falls_back_to_silence() {
+        let _log = MISSING_PAIR_LOG.lock().unwrap();
         let pools = InputPools {
             video: FramePool::new("unused", 1, 1),
             audio: FramePool::new("stereo", 2, 16),
@@ -507,9 +513,11 @@ mod tests {
             }
         }
 
+        let _log = MISSING_PAIR_LOG.lock().unwrap();
         let warnings = Arc::new(AtomicU32::new(0));
         let subscriber = tracing_subscriber::registry().with(CountWarnings(Arc::clone(&warnings)));
         let _scope = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
         let pools = InputPools {
             video: FramePool::new("unused", 1, 1),
             audio: FramePool::new("small", 1, 8),
