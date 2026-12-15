@@ -32,6 +32,8 @@ pub struct SrtConfig {
 
 pub struct SrtInput {
     worker: Worker,
+    // Drop after the worker. Last-user cleanup can take longer than stop().
+    runtime: Option<SrtRuntime>,
     pools: InputPools,
     config: SrtConfig,
     mode: Mode,
@@ -44,6 +46,7 @@ impl SrtInput {
     pub fn new(id: ChannelId, pools: InputPools, config: SrtConfig) -> Self {
         Self {
             worker: Worker::new(id),
+            runtime: None,
             pools,
             config,
             mode: Mode::default(),
@@ -88,6 +91,11 @@ impl VideoInput for SrtInput {
     }
 
     fn start(&mut self, sender: InputSender) -> Result<(), MediaError> {
+        if self.runtime.is_none() {
+            self.runtime = Some(SrtRuntime::acquire().inspect_err(|error| {
+                sender.set_status(InputStatus::Error(error.to_string()));
+            })?);
+        }
         let config = self.config.clone();
         let stats = Arc::clone(&self.stats);
         let mode = self.mode.clone();
@@ -114,7 +122,6 @@ fn run(
     hardware: bool,
     mut backoff: ReconnectBackoff,
 ) -> Result<(), MediaError> {
-    let _runtime = SrtRuntime::acquire_cancellable(&session.stop.0)?;
     let mut device = hardware.then(DecodeDevice::default);
     let mut listener = match config.mode {
         SrtMode::Caller => None,

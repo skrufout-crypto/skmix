@@ -111,12 +111,12 @@ Get-ChildItem "$env:SRT_DIR\bin" -Filter '*srt*.dll'
 
 ### Ubuntu 24.04 x64
 
-Установите [libsrt-openssl-dev](https://packages.ubuntu.com/noble/all/libsrt-openssl-dev/filelist) и заголовки FFmpeg. В Ubuntu пакет SRT находится в репозитории Universe.
+Установите [libsrt-openssl-dev](https://packages.ubuntu.com/noble/libsrt-openssl-dev) и заголовки FFmpeg. В Ubuntu пакет SRT находится в репозитории Universe. Системный libavformat может загружать вариант SRT с GnuTLS. Для входа используем отдельный статический архив libsrt.a с OpenSSL и скрываем его символы при линковке тестов.
 
 ```sh
 sudo apt-get update
 sudo apt-get install -y build-essential clang libclang-dev pkg-config ffmpeg \
-  libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libsrt-openssl-dev
+  libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libsrt-openssl-dev libssl-dev
 unset SRT_DIR FFMPEG_DIR
 pkg-config --modversion srt libavformat libavcodec libavutil libswresample
 pkg-config --cflags --libs srt
@@ -249,4 +249,4 @@ cargo test --locked -p inputs --release --features srt --test srt caller_10min -
 | Ресурсы | Стабильное число дескрипторов, после остановки `port_released=true`, `in_use=0/0` |
 | Секреты | `secret_matches=0` при ненулевом объёме проверенных debug-сообщений |
 
-Для обоих типов входа целевое время `stop()` — до 200 мс. Сравнивайте его отдельно с итоговой проверкой ресурсов. В SRT после остановки тест даёт libsrt ещё 1,75 с на фоновое освобождение, затем проверяет дескрипторы и повторную привязку к порту.
+Для обоих типов входа целевое время `stop()` — до 200 мс. Оно включает завершение рабочего потока и закрытие его сокетов. Последний экземпляр адаптера при уничтожении синхронно освобождает общую библиотеку. Это может занять больше времени, поэтому не удаляйте последний адаптер в цикле отрисовки. Тест SRT выдерживает ещё 1,75 с перед контрольным замером хендлов и проверкой повторной привязки порта.

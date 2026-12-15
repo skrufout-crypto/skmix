@@ -163,7 +163,7 @@ impl Lane {
         // Avoid sleeping across the expected 60 Hz publication. This
         // test-only polling cost is included in the process CPU measurement.
         if self.last_capture.is_some_and(|t| {
-            (Duration::from_millis(8)..Duration::from_millis(22)).contains(&t.elapsed())
+            (Duration::from_millis(4)..Duration::from_millis(32)).contains(&t.elapsed())
         }) {
             let now = Instant::now();
             while now.elapsed() < Duration::from_micros(80) {

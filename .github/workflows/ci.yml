@@ -69,9 +69,12 @@ jobs:
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'e4a40b46e3a3f3e5f2ed28352bd1fd6c733ae3808a8743682ef7f0d4e20c7d51') { throw 'Unexpected FFmpeg digest' }
           7z x $archive "-o$env:RUNNER_TEMP" -y -bso0
           if ($LASTEXITCODE -ne 0) { throw 'FFmpeg extraction failed' }
-          python -m pip install --target "$env:RUNNER_TEMP\clang" --only-binary=:all: libclang==18.1.1
+          # Keep the C parser and the compiler's intrinsic headers in sync.
+          $llvm = Split-Path -Parent (Get-Command clang.exe).Source
+          if (!(Test-Path "$llvm\libclang.dll")) { throw 'Matching libclang is missing' }
+          clang.exe --version
           "FFMPEG_DIR=$env:RUNNER_TEMP\$build" >> $env:GITHUB_ENV
-          "LIBCLANG_PATH=$env:RUNNER_TEMP\clang\clang\native" >> $env:GITHUB_ENV
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
           "$env:RUNNER_TEMP\$build\bin" >> $env:GITHUB_PATH
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: rustup default stable
@@ -82,7 +85,7 @@ jobs:
       - run: cargo test --locked --workspace --features inputs/ffmpeg -- --nocapture
       - name: Install system libsrt with OpenSSL
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y --no-install-recommends libsrt-openssl-dev
+        run: sudo apt-get install -y --no-install-recommends libsrt-openssl-dev libssl-dev
       - name: Extract the pinned Haivision SRT SDK for MSVC x64
         if: runner.os == 'Windows'
         shell: pwsh

@@ -31,11 +31,32 @@ fn main() {
         }
         vec![prefix.join("include")]
     } else {
-        pkg_config::Config::new()
+        let linux = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+        let sdk = pkg_config::Config::new()
+            .cargo_metadata(!linux)
             .atleast_version("1.5")
             .probe("srt")
-            .expect("install libsrt 1.5 development files or point SRT_DIR at its SDK prefix")
-            .include_paths
+            .expect("install libsrt 1.5 development files or point SRT_DIR at its SDK prefix");
+        if linux {
+            // Ubuntu's libavformat already loads libsrt-gnutls. Keep the
+            // OpenSSL SDK's C++ globals private to avoid symbol interposition
+            // and running two destructors on the same state during exit.
+            let lib = PathBuf::from(
+                pkg_config::get_variable("srt", "libdir")
+                    .expect("libsrt pkg-config file must provide libdir"),
+            );
+            assert!(
+                lib.join("libsrt.a").is_file(),
+                "install libsrt-openssl-dev with its static archive"
+            );
+            println!("cargo:rustc-link-search=native={}", lib.display());
+            println!("cargo:rustc-link-lib=static:-bundle=srt");
+            println!("cargo:rustc-link-arg=-Wl,--exclude-libs,libsrt.a");
+            for library in ["stdc++", "ssl", "crypto"] {
+                println!("cargo:rustc-link-lib={library}");
+            }
+        }
+        sdk.include_paths
     };
     let mut builder = bindgen::Builder::default()
         .header_contents(

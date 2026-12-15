@@ -201,6 +201,7 @@ impl<'a> Stream<'a> {
         still: bool,
     ) -> Result<(), MediaError> {
         let mut last_signal = Instant::now();
+        let mut published = None;
         let mut retry = ReconnectBackoff::default();
         let mut next_retry = None;
         while !stop.is_stopped() {
@@ -219,6 +220,14 @@ impl<'a> Stream<'a> {
                     if let Some(mut data) = self.pools.video.try_acquire() {
                         let format = frame.copy(&mut data)?;
                         drop(frame);
+                        // The SDK may deliver several buffered pictures in a
+                        // burst. Bound catch-up at 250 fps after freeing the
+                        // native frame, without changing its capture time or PTS.
+                        if let Some(last) = published {
+                            if !stop.wait_precise(last + Duration::from_millis(4)) {
+                                break;
+                            }
+                        }
                         if self.format != Some(format) {
                             self.format = Some(format);
                             self.tx.set_status(InputStatus::Active { format });
@@ -231,6 +240,7 @@ impl<'a> Stream<'a> {
                             now,
                             sequence,
                         )?);
+                        published = Some(Instant::now());
                     }
                 }
                 Frame::Audio(frame) => {
