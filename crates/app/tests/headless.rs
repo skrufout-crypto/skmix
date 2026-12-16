@@ -132,7 +132,11 @@ fn closing_flushes_the_latest_bus_matrix_and_all_output_routes_before_relaunch()
     let mut next = original.clone();
     next.audio.inputs[0].channel_matrix = ChannelMatrix2x2::MONO_L;
     next.audio.inputs[0].send_a = true;
-    next.audio.inputs[4].send_b = true;
+    next.audio.inputs[3].send_b = true;
+    // Keep EXT configured but unrouted. A base/headless build has no cpal
+    // feature and CI runners must not have to open a microphone.
+    next.audio.inputs[4].channel_matrix = ChannelMatrix2x2::MONO_R;
+    next.audio.inputs[4].gain_db = -9.;
     next.audio.buses[1].gain_db = -4.5;
     next.audio.buses[2].target_lufs = -14.;
     for id in OutputId::ALL {
