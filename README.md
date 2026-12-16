@@ -2,7 +2,7 @@
 
 [![Workspace CI](https://github.com/skrufout-crypto/skmix/actions/workflows/ci.yml/badge.svg)](https://github.com/skrufout-crypto/skmix/actions/workflows/ci.yml)
 
-SKMIX — Rust-проект для спортивных трансляций с четырьмя входами и прямым переключением программы. [Микшер и стереотракт](docs/color_and_audio_pipeline.md) формируют Program 1080p и звук 48 кГц на общей шкале времени. [Кодирование и выходы](docs/encoding_quality.md) поддерживают два независимых RTMP/RTMPS, запись MKV или фрагментированного MP4, SRT и NDI. Для запуска медиатракта используйте библиотечный API или интеграционный стенд. CLI создаёт, проверяет и восстанавливает сессии.
+SKMIX — Rust-проект для спортивных трансляций с четырьмя входами и прямым переключением программы. [Микшер и стереотракт](docs/color_and_audio_pipeline.md) формируют Program 1080p и звук 48 кГц на общей шкале времени. [Кодирование и выходы](docs/encoding_quality.md) поддерживают два независимых RTMP/RTMPS, запись MKV или фрагментированного MP4, SRT и NDI. Приложение запускается с [пультом оператора](docs/user_guide.md) или в автономном режиме `--headless`. Оба режима читают один формат сессии.
 
 | Флаг пакета `inputs` | Источники | Подготовка |
 |---|---|---|
@@ -18,16 +18,27 @@ SKMIX — Rust-проект для спортивных трансляций с 
 
 ## Быстрый старт
 
-Используйте Rust stable x64 с Cargo, rustfmt и Clippy. Минимальный Rust для сборки — 1.82. На Windows нужен линкер MSVC с Windows SDK, на Linux — системный компилятор и линкер. Отдельные SDK видеоплат не требуются.
+Используйте Rust stable x64 с Cargo, rustfmt и Clippy. Базовая сборка без дополнительных функций совместима с Rust 1.82. Для графической сборки используйте актуальный stable. На Windows нужен линкер MSVC с Windows SDK, на Linux — системный компилятор и линкер. Отдельные SDK видеоплат не требуются.
 
 ```sh
 cargo build --locked --workspace --no-default-features
 cargo run -p app -- --validate-config configs/default_sports_1080p50.toml --log-level info
 cargo run -p app -- --dump-default-config 60p --out session.toml
-cargo run -p app -- --config session.toml --headless --log-dir logs --log-level debug
+cargo run --locked -p app -- --config session.toml --headless --seconds 60 --log-dir logs --log-level debug
 ```
 
 Команда экспорта заменяет указанный файл и сохраняет предыдущую валидную сессию в `.bak`. Примеры не содержат рабочих ключей. Храните реальные сессии и резервные копии вне публичного репозитория.
+
+### Пульт оператора
+
+Для графического запуска подготовьте [FFmpeg и libclang](docs/build_ffmpeg.md), драйверы GPU и системные библиотеки звука. В Ubuntu для звука нужны `pkg-config` и `libasound2-dev`. В следующем примере используется файл `session.toml`, созданный выше. Перед запуском проверьте, какие выходы включены в сессии.
+
+```sh
+cargo build --locked --release -p app --features gui
+cargo run --locked --release -p app --features gui -- --config session.toml
+```
+
+Флаг `gui` включает GPU, HDMI, FFmpeg и аудиоустройства. Добавляйте нужные источники и выходы через запятую, например `--features gui,ndi,srt,decklink`. Для этого подготовьте [NDI и SRT](docs/sdk_ndi_srt.md) и [DeckLink](docs/capture_hardware.md). В режиме `--headless` отключите HDMI в сессии. Для остановки нажмите Ctrl+C и дождитесь завершения записи.
 
 ## Проверки
 
@@ -81,10 +92,10 @@ git hook run pre-commit
 
 - `core` экспортирует библиотеку `skmix_core`. В ней находятся идентификаторы, медиаформаты, часы, буферы и контракты потоков.
 - `config` экспортирует `skmix_config`. Схема TOML и JSON использует `ChannelId`, `FrameRate`, `OutputId` из ядра.
-- `app` связывает CLI, конфигурацию и журналирование. Флаги `ndi`, `srt`, `decklink`, `aja-ntv2` передаются в `inputs` и `outputs`, `capture` — в `inputs`, `hdmi` — в `outputs`, `gpl-codecs` — в `encode`.
+- `app` управляет сессией, входами и выходами, принимает команды пульта и сохраняет настройки. Флаги `ndi`, `srt`, `decklink`, `aja-ntv2` передаются в `inputs` и `outputs`, `capture` — в `inputs`, `hdmi` — в `outputs`, `gpl-codecs` — в `encode`.
 - `inputs::from_channel_config` создаёт вход из полной конфигурации канала, включая `audio_channel_pair`. Для `inputs::from_config` достаточно конфигурации источника, стереопара по умолчанию — 0.
 - `mixer` использует DX12 или Vulkan через wgpu. Без флага `gpu` работает CPU-бэкенд. `audio` поддерживает AFV и внешний вход через `cpal`. Для сборки с `cpal` в Ubuntu установите `libasound2-dev` и `pkg-config`.
-- `encode` формирует H.264 + AAC. `outputs::live::Broadcast` управляет выходами и возвращает `ProgramSink` для микшера. Операторский экран `ui` запланирован на Этап 8.
+- `encode` формирует H.264 + AAC. `outputs::live::Broadcast` управляет выходами и возвращает `ProgramSink` для микшера. `ui` показывает четыре входа и Program из памяти GPU, управляет матрицами L/R и шинами Master, A и B. Пульт и HDMI используют общий цикл событий winit.
 
 В `core`, `config`, `audio`, `mixer`, `ui` и `app` сохраняется безусловный `forbid(unsafe_code)`. В `inputs` действует `deny(unsafe_code)` с локальными разрешениями в `src/ffi/ffmpeg`, `src/ffi/ndi`, `src/ffi/srt`, `src/ffi/decklink`, `src/ffi/aja`, `src/capture/media_foundation` и `src/capture/v4l2`. CI проверяет расположение блоков и пояснения `// SAFETY:`. В `encode` разрешение ограничено `src/ffi/ffmpeg`, в `outputs` оно действует в `src/ffi/ffmpeg`, `src/ffi/srt`, `src/ffi/ndi`, `src/ffi/decklink` и `src/ffi/aja`. Публичный API адаптеров безопасен.
 

@@ -1,6 +1,6 @@
 # Входы SKMIX и сборка с FFmpeg
 
-`inputs` по умолчанию собирает TestPattern и PNG. Привязки C создаёт [ffmpeg-sys-next](https://docs.rs/crate/ffmpeg-sys-next/8.1.0/source/build.rs) только при включённом `ffmpeg`. Из корня workspace используйте `--features inputs/ffmpeg`, из пакета `-p inputs` или `-p app` достаточно `--features ffmpeg`. Приложение пока проверяет сессию. Для запуска каналов используйте API библиотеки или тесты ниже.
+`inputs` по умолчанию собирает TestPattern и PNG. Привязки C создаёт [ffmpeg-sys-next](https://docs.rs/crate/ffmpeg-sys-next/8.1.0/source/build.rs) только при включённом `ffmpeg`. Из корня workspace используйте `--features inputs/ffmpeg`, из пакета `-p inputs` или `-p app` достаточно `--features ffmpeg`. Для запуска сессии без окна используйте `cargo run --locked -p app --features ffmpeg -- --config session.toml --headless`. Для [пульта оператора](user_guide.md) соберите `app` с `--features gui`, который уже включает FFmpeg. Перед запуском проверьте включённые выходы и каталог записи.
 
 **Никаких поставок SDK, заголовков, DLL, LIB, SO, архивов, медиа, реальных сессий или ключей в Git.** Для локальных файлов используйте исключённые `.local/` и `artifacts/` или каталоги вне проекта. Включите `git config --local core.hooksPath .githooks`. Проверьте индекс командами `git diff --cached --stat` и `git hook run pre-commit`.
 
