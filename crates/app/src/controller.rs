@@ -20,6 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "ffmpeg")]
+mod bitrate;
+
 const SDI_LOCKED: &str = "Сначала остановите выход SDI, затем измените его настройки.";
 const ROLLBACK_FAILED: &str =
     "Не удалось полностью восстановить настройки. Проверьте источники и шины.";
@@ -55,6 +58,8 @@ pub enum Request {
     Apply(Box<AppConfig>),
     #[cfg(feature = "gui")]
     Discover,
+    #[cfg(feature = "gui")]
+    Rescan,
     /// Ordered behind accepted edits, including those still in the queue.
     #[cfg(feature = "gui")]
     Restore,
@@ -192,6 +197,8 @@ struct Session {
     program: Program,
     #[cfg(feature = "ffmpeg")]
     broadcast: outputs::live::Broadcast,
+    #[cfg(feature = "ffmpeg")]
+    rates: [Option<bitrate::Pending>; 2],
     channels: Channels,
     cfg: AppConfig,
     launched: skmix_config::ProjectConfig,
@@ -240,6 +247,17 @@ impl Session {
                 errors[id.index()] = true;
             }
         }
+        #[cfg(feature = "ffmpeg")]
+        {
+            // Leave room for a cold driver submission of up to half a second at 60p.
+            let stats = broadcast.encoders();
+            if [stats.stream.backend, stats.record.backend]
+                .contains(&Some(skmix_config::VideoBackend::Qsv))
+            {
+                channels.pools.program.nv12 =
+                    skmix_core::FramePool::new("program-nv12", 32, mixer::NV12_BYTES);
+            }
+        }
         let program = Program::spawn(
             &cfg,
             options.backend,
@@ -273,6 +291,8 @@ impl Session {
                 program,
                 #[cfg(feature = "ffmpeg")]
                 broadcast,
+                #[cfg(feature = "ffmpeg")]
+                rates: [None, None],
                 channels,
                 launched: cfg.project.clone(),
                 cfg,
@@ -295,6 +315,14 @@ impl Session {
         let mut execution = skmix_platform::Execution::default();
         let startup = Instant::now();
         let mut started = false;
+        #[cfg(feature = "lab")]
+        let rate_test = !self.options.graphical
+            && std::env::var_os("SKMIX_LAB_BITRATE").as_deref() == Some(std::ffi::OsStr::new("1"));
+        #[cfg(feature = "lab")]
+        let mut steps = [(20, 6000, 4000), (40, 4000, 7000), (60, 7000, 8000)]
+            .into_iter()
+            .filter(|_| rate_test)
+            .peekable();
         while !self.options.quit.load(Ordering::Acquire) && !self.program.finished() {
             if let Ok(req) = rx.recv_timeout(Duration::from_millis(6)) {
                 self.accept(req);
@@ -311,10 +339,23 @@ impl Session {
                 if !ready {
                     tracing::warn!("Window preroll timed out");
                 }
+                #[cfg(feature = "ffmpeg")]
+                self.broadcast.preroll()?;
                 self.monitor.start(&self.cfg, self.options.graphical);
                 started = self.program.start_clock();
             }
             let ticks = self.publish(false);
+            #[cfg(feature = "lab")]
+            if let Some((_, rate, record)) = steps.next_if(|(at, _, _)| ticks >= at * fps) {
+                self.accept(Request::Control(ControlCommand::SetStreamBitrateKbps(rate)));
+                if std::env::var_os("SKMIX_LAB_INDEPENDENT").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    self.accept(Request::Control(ControlCommand::SetRecordBitrateKbps(
+                        record,
+                    )));
+                }
+            }
             execution.set_live(self.state.lock().snapshot.outputs.iter().any(|(s, _)| {
                 matches!(
                     s,
@@ -379,6 +420,8 @@ impl Session {
         let service_failed = self.broadcast.service(&mut next).is_err();
         #[cfg(not(feature = "ffmpeg"))]
         let service_failed = false;
+        #[cfg(feature = "ffmpeg")]
+        self.settle_rates(&next);
         if service_failed {
             self.state.lock().notice = Some("Ошибка выхода. Проверьте подключение.");
         }
@@ -435,6 +478,8 @@ impl Session {
                 ControlCommand::StartOutput(_) => "start",
                 ControlCommand::StopOutput(_) => "stop",
                 ControlCommand::SetOutputAudioBus(..) => "route",
+                ControlCommand::SetStreamBitrateKbps(_) => "stream_bitrate",
+                ControlCommand::SetRecordBitrateKbps(_) => "record_bitrate",
                 _ => "control",
             },
             Request::ApplyInput(..) => "input",
@@ -442,7 +487,7 @@ impl Session {
             #[cfg(feature = "gui")]
             Request::Hdmi(_) => "hdmi",
             #[cfg(feature = "gui")]
-            Request::Discover => "discovery",
+            Request::Discover | Request::Rescan => "discovery",
             #[cfg(feature = "gui")]
             Request::Restore => "restore",
             #[cfg(feature = "lab")]
@@ -510,11 +555,14 @@ impl Session {
                 Ok(false)
             }
             #[cfg(feature = "gui")]
-            Request::Discover => {
+            Request::Discover | Request::Rescan => {
                 if self.discovery.as_ref().is_none_or(JoinHandle::is_finished) {
                     #[cfg(feature = "ndi")]
                     let _ = self.channels.runtimes.ndi();
-                    self.discovery = Some(crate::window::discover(self.state.clone())?);
+                    self.discovery = Some(crate::window::discover(
+                        self.state.clone(),
+                        matches!(request, Request::Rescan),
+                    )?);
                 }
                 Ok(false)
             }
@@ -537,6 +585,14 @@ impl Session {
                 result?;
                 self.cfg = next;
                 return Ok(true);
+            }
+            #[cfg(feature = "ffmpeg")]
+            ControlCommand::SetStreamBitrateKbps(rate) => return self.change_bitrate(0, rate),
+            #[cfg(feature = "ffmpeg")]
+            ControlCommand::SetRecordBitrateKbps(rate) => return self.change_bitrate(1, rate),
+            #[cfg(not(feature = "ffmpeg"))]
+            ControlCommand::SetStreamBitrateKbps(_) | ControlCommand::SetRecordBitrateKbps(_) => {
+                return Err(MediaError::UnsupportedFormat)
             }
             ControlCommand::SetOutputAudioBus(..) | ControlCommand::RequestEncoderKeyframe => {
                 self.output(c)?;
@@ -584,6 +640,8 @@ impl Session {
 
     fn apply(&mut self, mut next: AppConfig, manual: Option<ChannelId>) -> Result<(), MediaError> {
         validate_draft(&self.cfg, &mut next)?;
+        #[cfg(feature = "ffmpeg")]
+        let rates = self.rates_from_form(&mut next);
         let old = self.cfg.clone();
         let commands = audio_delta(&old, &next);
         check_space(&self.program.commands, commands.len())?;
@@ -614,7 +672,10 @@ impl Session {
                 let rx = self.channels.activate(input)?;
                 self.publish_input(id, rx)?;
             }
-            queue_audio(&self.program.commands, &old, &next, commands)
+            queue_audio(&self.program.commands, &old, &next, commands)?;
+            #[cfg(feature = "ffmpeg")]
+            self.queue_form_rates(rates)?;
+            Ok(())
         })();
         if let Err(error) = result {
             let mut failed = false;

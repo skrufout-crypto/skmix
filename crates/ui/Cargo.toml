@@ -10,6 +10,7 @@ workspace = true
 
 [features]
 default = []
+lab = ["gui"]
 gui = [
     "dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:winit", "dep:wgpu",
     "dep:mixer", "mixer/gpu", "dep:outputs", "outputs/hdmi",

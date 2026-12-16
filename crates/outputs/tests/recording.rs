@@ -27,6 +27,8 @@ const FRAMES: u32 = 240;
 // MPEG presentation and decode times differ at the first access unit.
 fn packets() -> (CodecConfig, Vec<Arc<EncodedPacket>>) {
     let mut profile = AppConfig::sports(FPS).encode.stream;
+    // Auto may select hardware that negotiates away the B-frames this fixture tests.
+    profile.backend = skmix_config::VideoBackend::X264;
     profile.preset = "ultrafast".into();
     profile.bframes = 2;
     profile.lookahead_frames = 10;

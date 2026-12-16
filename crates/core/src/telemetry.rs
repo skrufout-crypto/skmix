@@ -152,8 +152,37 @@ pub struct MixerMetrics {
     pub slot_contention: [u64; 4],
 }
 
+/// Only encoder flags can appear here. No destinations or credentials.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EffectiveEncodeProfile {
+    pub backend: &'static str,
+    pub preset: String,
+    pub downgraded: Vec<&'static str>,
+    pub options: Vec<(&'static str, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitrateReconfigMode {
+    InPlace,
+    HotSwap,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TelemetrySnapshot {
+    pub target_stream_bitrate_kbps: u32,
+    pub actual_stream_bitrate_kbps: u32,
+    pub effective_stream_backend: Option<Arc<EffectiveEncodeProfile>>,
+    pub bitrate_reconfig_mode: Option<BitrateReconfigMode>,
+    pub bitrate_changes_count: u64,
+    pub bitrate_reconfig_failures: u64,
+    pub bitrate_reconfig_pending: bool,
+    pub target_record_bitrate_kbps: u32,
+    pub actual_record_bitrate_kbps: u32,
+    pub effective_record_backend: Option<Arc<EffectiveEncodeProfile>>,
+    pub record_bitrate_reconfig_mode: Option<BitrateReconfigMode>,
+    pub record_bitrate_changes_count: u64,
+    pub record_bitrate_reconfig_failures: u64,
+    pub record_bitrate_reconfig_pending: bool,
     pub encoders: [EncodeMetrics; 2],
     pub recording: RecordingMetrics,
     pub srt: TransportMetrics,
@@ -178,6 +207,20 @@ impl TelemetrySnapshot {
     #[must_use]
     pub fn new(program: ChannelId, fps: FrameRate) -> Self {
         Self {
+            target_stream_bitrate_kbps: 0,
+            actual_stream_bitrate_kbps: 0,
+            effective_stream_backend: None,
+            bitrate_reconfig_mode: None,
+            bitrate_changes_count: 0,
+            bitrate_reconfig_failures: 0,
+            bitrate_reconfig_pending: false,
+            target_record_bitrate_kbps: 0,
+            actual_record_bitrate_kbps: 0,
+            effective_record_backend: None,
+            record_bitrate_reconfig_mode: None,
+            record_bitrate_changes_count: 0,
+            record_bitrate_reconfig_failures: 0,
+            record_bitrate_reconfig_pending: false,
             encoders: [EncodeMetrics::default(); 2],
             recording: RecordingMetrics::default(),
             srt: TransportMetrics::default(),

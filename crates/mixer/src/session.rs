@@ -154,6 +154,8 @@ impl MixerSession {
             ControlCommand::SetOutputAudioBus(_, _)
             | ControlCommand::StartOutput(_)
             | ControlCommand::StopOutput(_)
+            | ControlCommand::SetStreamBitrateKbps(_)
+            | ControlCommand::SetRecordBitrateKbps(_)
             | ControlCommand::RequestEncoderKeyframe => return Err(MediaError::UnsupportedFormat),
             _ => self.audio.command(command)?,
         }
@@ -363,6 +365,8 @@ impl MixerThread {
             ControlCommand::SetOutputAudioBus(_, _)
                 | ControlCommand::StartOutput(_)
                 | ControlCommand::StopOutput(_)
+                | ControlCommand::SetStreamBitrateKbps(_)
+                | ControlCommand::SetRecordBitrateKbps(_)
                 | ControlCommand::RequestEncoderKeyframe
         ) {
             return Err(MediaError::UnsupportedFormat);

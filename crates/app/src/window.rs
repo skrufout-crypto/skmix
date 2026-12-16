@@ -13,12 +13,19 @@ use crate::{
     AppController, Launch, Request, Shutdown,
 };
 
-pub(crate) fn discover(state: Arc<Mutex<Panel>>) -> Result<JoinHandle<()>, MediaError> {
+pub(crate) fn discover(
+    state: Arc<Mutex<Panel>>,
+    refresh: bool,
+) -> Result<JoinHandle<()>, MediaError> {
     Ok(thread::Builder::new()
         .name("skmix-discovery".into())
         .spawn(move || {
             let mut found = Devices {
-                encoders: encode::probe_available_encoders(),
+                encoders: if refresh {
+                    encode::refresh_available_encoders()
+                } else {
+                    encode::probe_available_encoders()
+                },
                 ..Devices::default()
             };
             let audio = cpal::default_host();
@@ -127,6 +134,7 @@ impl Host for WindowHost {
             Action::ApplyInput(id, input) => Request::ApplyInput(id, input),
             Action::Apply(cfg) => Request::Apply(cfg),
             Action::Refresh => Request::Discover,
+            Action::Rescan => Request::Rescan,
             Action::Hdmi(feed) => Request::Hdmi(feed),
         };
         self.retry |= self.port.send(command).is_err();

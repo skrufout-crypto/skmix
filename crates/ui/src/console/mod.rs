@@ -1,3 +1,5 @@
+mod bitrate;
+pub(crate) mod lab;
 mod profiles;
 mod settings;
 mod sound;
@@ -31,6 +33,9 @@ pub(crate) struct Console {
     notice: Option<(String, Instant)>,
     live: Option<Instant>,
     stop: StopGuard,
+    bitrate: bitrate::RateBar,
+    #[cfg(feature = "lab")]
+    pub(crate) rehearsal: Option<lab::Rehearsal>,
 }
 
 impl Console {
@@ -46,6 +51,9 @@ impl Console {
             notice: None,
             live: None,
             stop: StopGuard::default(),
+            bitrate: bitrate::RateBar::default(),
+            #[cfg(feature = "lab")]
+            rehearsal: lab::Rehearsal::requested(),
         }
     }
 
@@ -78,6 +86,23 @@ impl Console {
 
     pub fn notify(&mut self, message: String) {
         self.notice = Some((message, Instant::now()));
+    }
+
+    /// An acknowledgement can arrive while a different settings tab is open.
+    /// Don't let Save resurrect a previous rate if that profile was untouched.
+    pub fn restore(&mut self, config: AppConfig) {
+        if let Some(editor) = &mut self.settings {
+            let draft = &mut editor.draft.encode;
+            if draft.stream == self.config.encode.stream {
+                draft.stream.clone_from(&config.encode.stream);
+            }
+            if draft.recording_mode == self.config.encode.recording_mode {
+                draft
+                    .recording_mode
+                    .clone_from(&config.encode.recording_mode);
+            }
+        }
+        self.config = config;
     }
 
     pub fn settings(&mut self, open: bool) {
@@ -189,7 +214,7 @@ impl Console {
         }
     }
 
-    fn dashboard(&mut self, ui: &Ui, frame: &Frame) {
+    fn dashboard(&mut self, ui: &mut Ui, frame: &Frame) {
         let rect = ui.max_rect();
         let width = (rect.width() - 28.)
             .min((rect.height() - 400.) * 3.55 + 60.)
@@ -262,15 +287,15 @@ impl Console {
             14.,
             DIM,
         );
-        if key(
+        let settings = key(
             ui,
             cell(right - 108., y + 8., 108., 32.),
             "settings",
             "Настройки",
             None,
-        )
-        .clicked()
-        {
+        );
+        lab::mark(&settings, "settings");
+        if settings.clicked() {
             self.settings(true);
         }
     }

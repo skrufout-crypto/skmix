@@ -37,7 +37,7 @@ fn writers() -> Option<u64> {
     Some(units()? + JOURNAL.load(Ordering::Relaxed) + SNAPSHOTS.load(Ordering::Relaxed))
 }
 
-pub const COLUMNS:&str="kind,second,wall_ms,ticks,rss_bytes,private_bytes,handles,threads,logical,reference_mhz,cycles,cycles_per_frame,cycle_cpu_pct,time_cpu_pct,cpu_us_per_frame,gpu_3d_pct,gpu_encode_pct,gpu_decode_pct,other_gpu_pct,noisy,writer_cycles,writer_pct,in_use,pool_failures,program_drops,rec_drops,all_output_drops,missed,audio_drops,video_drops,aac_drops,fps,gui_fps,record_bytes,encoder_count,aac_count,lufs_m,lufs_a,lufs_b,writer_dropped,stop_us,active_mask,clip_total,gui_max_gap_us,gui_resize_max_us,gui_resize_intervals,gui_resize_over_25ms";
+pub const COLUMNS:&str="kind,second,wall_ms,ticks,rss_bytes,private_bytes,handles,threads,logical,reference_mhz,cycles,cycles_per_frame,cycle_cpu_pct,time_cpu_pct,cpu_us_per_frame,gpu_3d_pct,gpu_encode_pct,gpu_decode_pct,other_gpu_pct,noisy,writer_cycles,writer_pct,in_use,pool_failures,program_drops,rec_drops,all_output_drops,missed,audio_drops,video_drops,aac_drops,fps,gui_fps,record_bytes,encoder_count,aac_count,lufs_m,lufs_a,lufs_b,writer_dropped,stop_us,active_mask,clip_total,gui_max_gap_us,gui_resize_max_us,gui_resize_intervals,gui_resize_over_25ms,target_stream_bitrate_kbps,actual_stream_bitrate_kbps,effective_stream_backend,bitrate_reconfig_mode,bitrate_changes_count,bitrate_reconfig_failures,rtmp1_reconnects,rtmp2_reconnects,srt_reconnects,rtmp1_packets,rtmp2_packets,srt_packets,running_mask,target_record_bitrate_kbps,actual_record_bitrate_kbps,effective_record_backend,record_bitrate_reconfig_mode,record_bitrate_changes_count,record_bitrate_reconfig_failures,stream_preset,stream_downgraded,record_preset,record_downgraded,stream_options,record_options";
 
 #[derive(Default)]
 pub struct Csv {
@@ -132,7 +132,8 @@ impl Csv {
                 .map(|x| u8::from(x >= 5.).to_string())
                 .unwrap_or_default(),
         ];
-        let tail = self.media_columns(row);
+        let mut tail = self.media_columns(row);
+        append_rates(&mut tail, row);
         self.line.clear();
         self.line.push_str(&first.join(","));
         self.line.push(',');
@@ -197,5 +198,54 @@ impl Csv {
             num(&row["gui_resize_intervals"]).to_string(),
             num(&row["gui_resize_over_25ms"]).to_string(),
         ]
+    }
+}
+
+fn append_rates(tail: &mut Vec<String>, row: &Value) {
+    // Strings are encoder identifiers and option names only. Do not copy
+    // arbitrary driver messages, addresses or configuration into CSV.
+    let label = |v: &Value| {
+        v.as_str()
+            .filter(|s| {
+                s.len() <= 256
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b" _-.|".contains(&c))
+                    && !s.starts_with('-')
+            })
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let r = &row["rates"];
+    for (i, key) in ["stream", "record"].into_iter().enumerate() {
+        tail.extend([
+            num(&r["target"][i]).to_string(),
+            num(&r["actual"][i]).to_string(),
+            label(&r[key]["backend"]),
+            label(&r["mode"][i]),
+            num(&r["changes"][i]).to_string(),
+            num(&r["failures"][i]).to_string(),
+        ]);
+        if i == 0 {
+            for field in ["reconnects", "sent"] {
+                tail.extend([0, 1, 3].map(|idx: usize| num(&row[field][idx]).to_string()));
+            }
+            let mask = (0..7).fold(0u8, |bits, i: usize| {
+                bits | (u8::from(row["running"][i].as_bool().unwrap_or_default()) << i)
+            });
+            tail.push(mask.to_string());
+        }
+    }
+    for key in ["stream", "record"] {
+        tail.push(label(&r[key]["preset"]));
+        tail.push(label(&r[key]["downgraded"]));
+    }
+    for key in ["stream", "record"] {
+        let options = r[key]["options"].as_str().filter(|s| {
+            s.len() <= 1024
+                && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b" _-.|:=".contains(&c))
+        });
+        tail.push(options.unwrap_or_default().into());
     }
 }

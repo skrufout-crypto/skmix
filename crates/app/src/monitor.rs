@@ -1,4 +1,4 @@
-//! Explicit numeric allow-list. Configs, URLs, stream IDs and driver error
+//! Only counters and fixed encoder identifiers. Configs, URLs, stream IDs and driver error
 //! strings never enter the telemetry stream.
 use crate::controller::{Shutdown, WindowStats};
 use serde_json::{json, Value};
@@ -159,6 +159,7 @@ impl Monitor {
         let dropped = s.outputs.each_ref().map(|(_, stats)| stats.dropped_count);
         let reconnects = s.outputs.each_ref().map(|(_, stats)| stats.reconnects);
         let record = &s.recording;
+        let rates = rate_report(s);
         let audio=s.audio_buses.map(|a|json!({"m":a.momentary_lufs,"s":a.short_term_lufs,
              "i":a.integrated_lufs,"peak":a.levels.peak_dbfs,"true_peak":a.true_peak_dbtp,"clipped":a.clipped_samples}));
         self.emit(json!({
@@ -175,7 +176,7 @@ impl Monitor {
             "gui_max_gap_us":window.max_gap_us,"gui_resize_max_us":window.resize_max_us,
             "gui_resize_intervals":window.resize_intervals,"gui_resize_over_25ms":window.resize_over_25ms,
             "gui_frames":window.frames,"gui_fps":window.fps,"minimized":window.minimized,
-            "hdmi":window.hdmi,"hdmi_frames":window.presents
+            "hdmi":window.hdmi,"hdmi_frames":window.presents,"rates":rates
         }));
         self.audio_peak = 0;
     }
@@ -198,4 +199,29 @@ impl Monitor {
         }
         Ok(())
     }
+}
+
+fn rate_report(s: &TelemetrySnapshot) -> Value {
+    let details = |p: Option<&skmix_core::EffectiveEncodeProfile>| {
+        p.map(
+            |p| {
+                let options = p.options.iter().map(|(key,value)| format!("{key}={value}")).collect::<Vec<_>>().join("|");
+                json!({"backend":p.backend,"preset":p.preset,"downgraded":p.downgraded.join("|"), "options":options})
+            },
+        )
+    };
+    let mode = |m| match m {
+        Some(skmix_core::BitrateReconfigMode::InPlace) => "InPlace",
+        Some(skmix_core::BitrateReconfigMode::HotSwap) => "HotSwap",
+        None => "",
+    };
+    json!({
+        "stream":details(s.effective_stream_backend.as_deref()),
+        "record":details(s.effective_record_backend.as_deref()),
+        "target":[s.target_stream_bitrate_kbps,s.target_record_bitrate_kbps],
+        "actual":[s.actual_stream_bitrate_kbps,s.actual_record_bitrate_kbps],
+        "mode":[mode(s.bitrate_reconfig_mode),mode(s.record_bitrate_reconfig_mode)],
+        "changes":[s.bitrate_changes_count,s.record_bitrate_changes_count],
+        "failures":[s.bitrate_reconfig_failures,s.record_bitrate_reconfig_failures],
+    })
 }

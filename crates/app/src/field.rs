@@ -77,16 +77,21 @@ fn offline(cfg: &AppConfig, profile: Profile) -> bool {
 }
 
 fn choose(cfg: &mut AppConfig, available: &[VideoBackend]) -> AppResult<()> {
-    use VideoBackend::{Amf, Nvenc, Qsv, X264};
+    use VideoBackend::{Amf, Auto, MediaFoundation, Nvenc, Qsv, Vaapi, X264};
     let p = &mut cfg.encode.stream;
-    p.backend = [p.backend, Nvenc, Qsv, X264, Amf]
-        .into_iter()
-        .find(|b| available.contains(b))
-        .ok_or("no available video encoder")?;
+    if available.is_empty() {
+        return Err("no available video encoder".into());
+    }
+    // Keep Auto through the real open so a transient session limit during
+    // startup still permits the next driver, even after a successful probe.
+    if p.backend != Auto && !available.contains(&p.backend) {
+        p.backend = Auto;
+    }
     p.preset = match p.backend {
         Nvenc => "p4",
         Amf => "speed",
-        Qsv | X264 => "veryfast",
+        Auto | Qsv | X264 => "veryfast",
+        MediaFoundation | Vaapi => "balanced",
     }
     .into();
     Ok(())

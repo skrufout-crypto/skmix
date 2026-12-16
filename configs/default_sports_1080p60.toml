@@ -182,11 +182,11 @@ target_lufs = -23.0
 latency_preset = "MaxQuality"
 
 [encode.stream]
-backend = "X264"
+backend = "Auto"
 rate_control = "Cbr"
 bitrate_kbps = 12000
 max_bitrate_kbps = 12000
-vbv_buffer_kbps = 24000
+vbv_buffer_kbps = 12000
 keyint_sec = 2
 bframes = 3
 lookahead_frames = 32
@@ -195,11 +195,11 @@ aq_mode = 3
 multipass = false
 
 [encode.recording_mode.Independent]
-backend = "X264"
+backend = "Auto"
 rate_control = "Cbr"
 bitrate_kbps = 25000
 max_bitrate_kbps = 25000
-vbv_buffer_kbps = 50000
+vbv_buffer_kbps = 25000
 keyint_sec = 2
 bframes = 3
 lookahead_frames = 32

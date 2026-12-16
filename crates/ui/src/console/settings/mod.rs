@@ -83,13 +83,14 @@ impl Settings {
                 (Tab::Quality, "Кодирование и качество"),
                 (Tab::Outputs, "Выходы и проект"),
             ] {
-                if ui
-                    .add_sized(
-                        [289., 36.],
-                        egui::Button::new(name).selected(tab == self.tab),
-                    )
-                    .clicked()
-                {
+                let button = ui.add_sized(
+                    [289., 36.],
+                    egui::Button::new(name).selected(tab == self.tab),
+                );
+                if tab == Tab::Quality {
+                    super::lab::mark(&button, "quality");
+                }
+                if button.clicked() {
                     self.tab = tab;
                 }
             }
@@ -198,7 +199,11 @@ impl Settings {
                 .fill(egui::Color32::from_rgb(28, 92, 155))
                 .min_size(vec2(210., 36.));
             let queued = std::mem::take(&mut self.submit_next_frame);
-            let clicked = ui.add_enabled(errors.is_empty(), apply).clicked();
+            let submit = ui.add_enabled(errors.is_empty(), apply);
+            if self.tab == Tab::Quality {
+                super::lab::mark(&submit, "quality-apply");
+            }
+            let clicked = submit.clicked();
             if errors.is_empty() && (clicked || (queued && inputs_tab)) {
                 if inputs_tab {
                     *choice = Some(Choice::Input(self.channel, candidate.inputs[index].clone()));
@@ -246,11 +251,14 @@ impl Settings {
                             Tab::Outputs => self.outputs(ui, frame, monitors, started),
                         });
                     });
+                if self.tab == Tab::Quality {
+                    ui.colored_label(OK, "В CBR и VBR битрейт меняется на ходу без остановки эфира.");
+                }
                 if self.tab != Tab::Inputs && frame.snapshot.outputs[..4].iter().any(|(s, _)| running(s))
                 {
                     ui.colored_label(
                         AMBER,
-                        "Для смены общего профиля остановите все выходы этого кодировщика и запустите их снова.",
+                        "Смена кодировщика и профиля качества требует перезапуска связанных выходов.",
                     );
                 }
                 self.buttons(ui, current, frame, &mut choice);
@@ -284,7 +292,7 @@ impl Console {
         let choice = settings.draw(ctx, &self.config, frame, &self.monitors, &self.started);
         match choice {
             Some(Choice::Dismiss) => return,
-            Some(Choice::Refresh) => self.actions.push(Action::Refresh),
+            Some(Choice::Refresh) => self.actions.push(Action::Rescan),
             Some(Choice::Input(id, input)) => self.apply_input(id, input),
             Some(Choice::Save) => {
                 settings.draft.inputs.clone_from(&self.config.inputs);

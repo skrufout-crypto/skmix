@@ -25,7 +25,10 @@ pub enum Action {
     Control(ControlCommand),
     ApplyInput(ChannelId, InputChannelConfig),
     Apply(Box<AppConfig>),
+    /// Settings opened. Reuse the current session's encoder probe, if any.
     Refresh,
+    /// Explicit operator request for a fresh hardware probe.
+    Rescan,
     Hdmi(Option<HdmiFeed>),
 }
 

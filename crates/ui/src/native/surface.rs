@@ -254,6 +254,10 @@ impl Surface {
         // is still the old size. Avoid rebuilding the font atlas on every move.
         let logical = dimensions(physical) / fit(physical);
         raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical));
+        #[cfg(feature = "lab")]
+        if let Some(script) = &mut console.rehearsal {
+            script.events(&ctx, frame, &mut raw);
+        }
         let full = ctx.run(raw, |ctx| console.draw(ctx, frame));
         state.handle_platform_output(window, full.platform_output);
         for (id, delta) in &full.textures_delta.set {

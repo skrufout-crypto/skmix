@@ -183,10 +183,13 @@ pub enum LatencyPreset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoBackend {
+    Auto,
     X264,
     Nvenc,
     Qsv,
     Amf,
+    MediaFoundation,
+    Vaapi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +208,9 @@ pub struct VideoEncodeProfile {
     pub bitrate_kbps: u32,
     pub max_bitrate_kbps: Option<u32>,
     pub vbv_buffer_kbps: Option<u32>,
+    /// Only an explicit opt-in permits a custom CBR buffer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_vbv: bool,
     /// CRF, or the constant quantizer when using CQP.
     #[serde(alias = "qp")]
     pub crf: Option<f32>,
@@ -247,6 +253,8 @@ struct WireProfile {
     bitrate_kbps: u32,
     max_bitrate_kbps: Option<u32>,
     vbv_buffer_kbps: Option<u32>,
+    #[serde(default)]
+    manual_vbv: bool,
     #[serde(alias = "qp")]
     crf: Option<f32>,
     keyint_sec: u32,
@@ -266,15 +274,20 @@ impl WireProfile {
         };
         let presets = match self.backend {
             VideoBackend::Nvenc => ["p4", "p5", "p7"],
-            VideoBackend::X264 | VideoBackend::Qsv => ["veryfast", "fast", "medium"],
-            VideoBackend::Amf => ["speed", "balanced", "quality"],
+            VideoBackend::Auto | VideoBackend::X264 | VideoBackend::Qsv => {
+                ["veryfast", "fast", "medium"]
+            }
+            VideoBackend::Amf | VideoBackend::MediaFoundation | VideoBackend::Vaapi => {
+                ["speed", "balanced", "quality"]
+            }
         };
-        VideoEncodeProfile {
+        let mut profile = VideoEncodeProfile {
             backend: self.backend,
             rate_control: self.rate_control,
             bitrate_kbps: self.bitrate_kbps,
             max_bitrate_kbps: self.max_bitrate_kbps,
             vbv_buffer_kbps: self.vbv_buffer_kbps,
+            manual_vbv: self.manual_vbv,
             crf: self.crf,
             keyint_sec: self.keyint_sec,
             bframes: self.bframes.unwrap_or(bframes),
@@ -284,7 +297,9 @@ impl WireProfile {
             multipass: self
                 .multipass
                 .unwrap_or(level == 2 && self.backend == VideoBackend::Nvenc),
-        }
+        };
+        profile.normalize_cbr();
+        profile
     }
 }
 
@@ -463,11 +478,12 @@ impl AppConfig {
 
 fn sports_profile(bitrate_kbps: u32) -> VideoEncodeProfile {
     VideoEncodeProfile {
-        backend: VideoBackend::X264,
+        backend: VideoBackend::Auto,
         rate_control: RateControl::Cbr,
         bitrate_kbps,
         max_bitrate_kbps: Some(bitrate_kbps),
-        vbv_buffer_kbps: Some(2 * bitrate_kbps),
+        vbv_buffer_kbps: Some(bitrate_kbps),
+        manual_vbv: false,
         crf: None,
         keyint_sec: 2,
         bframes: 3,

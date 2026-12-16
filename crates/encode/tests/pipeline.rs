@@ -471,3 +471,69 @@ fn failed_aac_session_can_be_started_again_after_detach() {
     assert_eq!(pipe.stats().stream.video_packets, 1);
     assert!(pipe.stats().stream.audio_packets >= 1);
 }
+
+#[test]
+fn live_rate_changes_preserve_subscribers_and_independent_timestamps() {
+    let mut cfg = cpu();
+    cfg.stream.set_bitrate_kbps(8000).unwrap();
+    cfg.recording_mode = RecordingMode::Independent(cfg.stream.clone());
+    let enc = EncodePipeline::new(&cfg, FrameRate::Fps60, 192).unwrap();
+    let queues = [
+        OutputId::Rtmp1,
+        OutputId::Rtmp2,
+        OutputId::Srt,
+        OutputId::Recorder,
+    ]
+    .map(|id| {
+        let q = PacketQueue::new(32);
+        enc.attach(id, q.clone()).unwrap();
+        q
+    });
+    let mut f = video();
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    for i in 0..170 {
+        if i == 4 {
+            assert!(enc.set_stream_bitrate_kbps(499).is_err());
+            assert!(enc.set_record_bitrate_kbps(150_001).is_err());
+            enc.set_stream_bitrate_kbps(4400).unwrap();
+        }
+        if i == 12 {
+            enc.set_record_bitrate_kbps(7000).unwrap();
+        }
+        f.pts = Pts90k(i * 1500);
+        enc.try_video(&f).unwrap();
+        while queues.iter().any(PacketQueue::is_empty) {
+            assert!(Instant::now() < deadline, "output stalled at frame {i}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let [first, second, srt, mkv] = queues.each_ref().map(|q| q.try_pop().unwrap());
+        assert!(Arc::ptr_eq(&first, &second) && Arc::ptr_eq(&first, &srt));
+        assert!(!Arc::ptr_eq(&first, &mkv));
+        for packet in [first, mkv] {
+            assert_eq!(packet.pts, f.pts);
+            assert_eq!(packet.dts, f.pts);
+        }
+    }
+    enc.stop().unwrap();
+    let stats = enc.stats();
+    for (s, rate) in [(&stats.stream, 4400), (&stats.record, 7000)] {
+        assert_eq!(s.target_kbps, rate);
+        assert_eq!(s.changes, 1);
+        assert_eq!(s.reconfig_failures, 0);
+        assert_eq!(s.dropped_video, 0);
+        assert_eq!(s.video_packets, 170);
+        assert!(s.reconfig_mode.is_some());
+    }
+}
+
+#[test]
+fn shared_recording_cannot_override_the_stream_bitrate() {
+    let cfg = cpu();
+    let enc = EncodePipeline::new(&cfg, FrameRate::Fps60, 192).unwrap();
+    assert!(enc.set_stream_bitrate_kbps(8000).is_err());
+    enc.attach(OutputId::Recorder, PacketQueue::new(8)).unwrap();
+    assert!(enc.set_record_bitrate_kbps(4400).is_err());
+    assert_eq!(enc.stats().stream.target_kbps, cfg.stream.bitrate_kbps);
+    assert!(!enc.stats().record.active);
+    enc.stop().unwrap();
+}

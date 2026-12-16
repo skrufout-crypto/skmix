@@ -300,8 +300,31 @@ impl Broadcast {
             ControlCommand::StartOutput(id) => self.start(*id),
             ControlCommand::StopOutput(id) => self.stop_output(*id),
             ControlCommand::RequestEncoderKeyframe => self.encoders.request_keyframe(),
+            ControlCommand::SetStreamBitrateKbps(rate) => {
+                self.encoders.set_stream_bitrate_kbps(*rate)
+            }
+            ControlCommand::SetRecordBitrateKbps(rate) => {
+                self.encoders.set_record_bitrate_kbps(*rate)
+            }
             _ => Err(MediaError::UnsupportedFormat),
         }
+    }
+
+    /// Complete device warmup on the owning encoder threads before clock start.
+    /// # Errors
+    /// Returns any preflight error from the video encoders.
+    pub fn preroll(&self) -> Result<(), MediaError> {
+        self.encoders.preroll()
+    }
+
+    /// Apply both active lane requests from one operator edit.
+    /// # Errors
+    /// An inactive encoder or invalid target rejects the complete batch.
+    pub fn request_rates(
+        &self,
+        rates: [Option<encode::BitrateRequest>; 2],
+    ) -> Result<(), MediaError> {
+        self.encoders.request_rates(rates)
     }
 
     #[must_use]
@@ -390,9 +413,7 @@ impl Broadcast {
             self.raw.sdi.failure();
         }
         let stats = self.encoders();
-        snapshot.active_video_encoders = stats.active_video_encoders;
-        snapshot.active_aac_encoders = stats.active_aac_encoders;
-        snapshot.encoders = [metrics(&stats.stream), metrics(&stats.record)];
+        publish_bitrates(snapshot, &stats);
         let mut network_idr = None;
         for id in OutputId::ALL.into_iter().take(4) {
             if let Some(w) = &self.workers[id.index()] {
@@ -563,6 +584,36 @@ impl Drop for Broadcast {
     }
 }
 
+fn publish_bitrates(snapshot: &mut TelemetrySnapshot, stats: &EncodeStats) {
+    snapshot.active_video_encoders = stats.active_video_encoders;
+    snapshot.active_aac_encoders = stats.active_aac_encoders;
+    snapshot.encoders = [metrics(&stats.stream), metrics(&stats.record)];
+    let stream = &stats.stream;
+    snapshot.target_stream_bitrate_kbps = stream.target_kbps;
+    snapshot.actual_stream_bitrate_kbps = stream.actual_kbps;
+    snapshot.effective_stream_backend = if stream.active {
+        stream.effective.clone()
+    } else {
+        None
+    };
+    snapshot.bitrate_reconfig_mode = stream.reconfig_mode;
+    snapshot.bitrate_changes_count = stream.changes;
+    snapshot.bitrate_reconfig_failures = stream.reconfig_failures;
+    snapshot.bitrate_reconfig_pending = stream.active && stream.pending;
+    let record = &stats.record;
+    snapshot.target_record_bitrate_kbps = record.target_kbps;
+    snapshot.actual_record_bitrate_kbps = record.actual_kbps;
+    snapshot.effective_record_backend = if record.active {
+        record.effective.clone()
+    } else {
+        None
+    };
+    snapshot.record_bitrate_reconfig_mode = record.reconfig_mode;
+    snapshot.record_bitrate_changes_count = record.changes;
+    snapshot.record_bitrate_reconfig_failures = record.reconfig_failures;
+    snapshot.record_bitrate_reconfig_pending = record.active && record.pending;
+}
+
 fn metrics(s: &EncoderStats) -> EncodeMetrics {
     EncodeMetrics {
         backend: s.backend.map(|b| match b {
@@ -570,6 +621,9 @@ fn metrics(s: &EncoderStats) -> EncodeMetrics {
             VideoBackend::X264 => "libx264",
             VideoBackend::Qsv => "h264_qsv",
             VideoBackend::Amf => "h264_amf",
+            VideoBackend::MediaFoundation => "h264_mf",
+            VideoBackend::Vaapi => "h264_vaapi",
+            VideoBackend::Auto => "auto",
         }),
         audio_codec: s.active.then_some(s.aac),
         avg_ms: s.window_avg_ms,

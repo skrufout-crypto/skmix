@@ -134,7 +134,7 @@ latency_preset = "Low"
 recording_mode = "SameAsStream"
 
 [encode.stream]
-backend = "Nvenc"
+backend = "Auto"
 rate_control = "Cbr"
 bitrate_kbps = 4500
 max_bitrate_kbps = 4500

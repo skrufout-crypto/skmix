@@ -1,17 +1,27 @@
 use egui::{ComboBox, DragValue, Ui};
 use skmix_config::{
     AppConfig, LatencyPreset as Delay, RateControl as Rate, RecordingContainer as Container,
-    RecordingMode, VideoBackend as Backend, VideoEncodeProfile as Profile,
+    RecordingMode, VideoBackend as Backend, VideoEncodeProfile as Profile, VIDEO_KBPS,
 };
 
 use super::{field, group, select, text_input, AMBER, DIM};
 use crate::Devices;
 
+const MODES: [(Rate, &str); 4] = [
+    (Rate::Cbr, "CBR"),
+    (Rate::Vbr, "VBR"),
+    (Rate::Crf, "CRF"),
+    (Rate::Cqp, "CQP"),
+];
+
 fn name(backend: Backend) -> &'static str {
     match backend {
+        Backend::Auto => "Авто",
         Backend::Nvenc => "NVENC",
         Backend::Qsv => "QSV",
         Backend::Amf => "AMF",
+        Backend::MediaFoundation => "MF H.264",
+        Backend::Vaapi => "VA-API",
         Backend::X264 => "x264",
     }
 }
@@ -24,8 +34,10 @@ fn preset(p: &mut Profile, delay: Delay) {
     };
     let values = match p.backend {
         Backend::Nvenc => ["p4", "p5", "p7"],
-        Backend::Amf => ["speed", "balanced", "quality"],
-        Backend::Qsv | Backend::X264 => ["veryfast", "fast", "medium"],
+        Backend::Amf | Backend::MediaFoundation | Backend::Vaapi => {
+            ["speed", "balanced", "quality"]
+        }
+        Backend::Auto | Backend::Qsv | Backend::X264 => ["veryfast", "fast", "medium"],
     };
     p.preset = values[level].into();
     p.bframes = bframes;
@@ -46,53 +58,103 @@ fn optional(ui: &mut Ui, title: &str, v: &mut Option<u32>, start: u32) {
     });
 }
 
-fn profile(ui: &mut Ui, p: &mut Profile, devices: &Devices, delay: Delay) {
+fn backend(ui: &mut Ui, p: &mut Profile, devices: &Devices, delay: Delay) {
     let prior = p.backend;
     field(ui, "Кодировщик", |ui| {
         ComboBox::from_id_salt("backend")
             .selected_text(name(p.backend))
             .show_ui(ui, |ui| {
+                ui.selectable_value(&mut p.backend, Backend::Auto, name(Backend::Auto))
+                    .on_hover_text("Первый доступный аппаратный кодировщик или x264");
                 for &backend in &devices.encoders {
-                    ui.selectable_value(&mut p.backend, backend, name(backend));
+                    if backend != Backend::Auto {
+                        ui.selectable_value(&mut p.backend, backend, name(backend))
+                            .on_hover_ui(|ui| {
+                                let modes = MODES
+                                    .into_iter()
+                                    .filter(|(mode, _)| backend.supports_rate_control(*mode))
+                                    .map(|(_, label)| label)
+                                    .collect::<Vec<_>>();
+                                ui.label(modes.join(" · "));
+                            });
+                    }
                 }
                 if devices.encoders.is_empty() {
                     ui.label("Обновите список устройств");
                 }
             });
     });
-    if !devices.encoders.contains(&p.backend) {
+    if p.backend != Backend::Auto && !devices.scanning && !devices.encoders.contains(&p.backend) {
         ui.colored_label(AMBER, "Кодировщик не обнаружен");
     }
     if prior != p.backend {
         preset(p, delay);
     }
+}
+
+fn bitrate(ui: &mut Ui, p: &mut Profile, stream: bool) {
+    let before = (p.bitrate_kbps, p.rate_control, p.manual_vbv);
     field(ui, "Управление", |ui| {
-        select(
-            ui,
-            "rate",
-            &mut p.rate_control,
-            &[
-                (Rate::Cbr, "CBR"),
-                (Rate::Vbr, "VBR"),
-                (Rate::Crf, "CRF"),
-                (Rate::Cqp, "CQP"),
-            ],
-        );
+        let current = MODES
+            .iter()
+            .find(|(mode, _)| *mode == p.rate_control)
+            .map_or("—", |(_, label)| *label);
+        ComboBox::from_id_salt("rate")
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                for (mode, label) in MODES {
+                    if p.backend.supports_rate_control(mode) {
+                        ui.selectable_value(&mut p.rate_control, mode, label);
+                    }
+                }
+            });
     });
     field(ui, "Битрейт", |ui| {
-        ui.add(
+        let response = ui.add_enabled(
+            matches!(p.rate_control, Rate::Cbr | Rate::Vbr),
             DragValue::new(&mut p.bitrate_kbps)
+                .range(VIDEO_KBPS)
                 .speed(50.)
                 .suffix(" kbps"),
         );
+        if stream {
+            super::super::lab::mark(&response, "quality-rate");
+        }
     });
+    if p.rate_control == Rate::Cbr {
+        field(ui, "Макс. битрейт", |ui| {
+            ui.label(format!("{} kbps", p.bitrate_kbps));
+            ui.checkbox(&mut p.manual_vbv, "Ручной VBV");
+        });
+        if before != (p.bitrate_kbps, p.rate_control, p.manual_vbv) {
+            // DragValue already constrains the displayed rate to VIDEO_KBPS.
+            let _ = p.set_bitrate_kbps(p.bitrate_kbps);
+        }
+        field(ui, "Буфер VBV", |ui| {
+            if p.manual_vbv {
+                let limit = p.cbr_buffer_limit();
+                let value = p.vbv_buffer_kbps.get_or_insert(p.bitrate_kbps);
+                ui.add(
+                    DragValue::new(value)
+                        .speed(50.)
+                        .range(500..=limit)
+                        .suffix(" kbps"),
+                );
+                ui.label(format!("≤ {limit}"));
+            } else {
+                ui.label(format!("{} kbps", p.bitrate_kbps));
+            }
+        });
+        return;
+    }
     optional(ui, "Макс. битрейт", &mut p.max_bitrate_kbps, p.bitrate_kbps);
-    optional(
-        ui,
-        "Буфер VBV",
-        &mut p.vbv_buffer_kbps,
-        p.bitrate_kbps.saturating_mul(2),
-    );
+    let start = p.cbr_buffer_limit();
+    optional(ui, "Буфер VBV", &mut p.vbv_buffer_kbps, start);
+}
+
+fn profile(ui: &mut Ui, p: &mut Profile, devices: &Devices, delay: Delay, stream: bool) {
+    backend(ui, p, devices, delay);
+    bitrate(ui, p, stream);
     field(ui, "CRF / QP", |ui| {
         let mut enabled = p.crf.is_some();
         if ui.checkbox(&mut enabled, "").changed() {
@@ -180,10 +242,11 @@ pub(super) fn editor(ui: &mut Ui, cfg: &mut AppConfig, devices: &Devices) {
             &mut enc.stream,
             devices,
             enc.latency_preset,
+            true,
         );
         group(&mut columns[1], "ЗАПИСЬ");
         if let RecordingMode::Independent(p) = &mut enc.recording_mode {
-            profile(&mut columns[1], p, devices, enc.latency_preset);
+            profile(&mut columns[1], p, devices, enc.latency_preset, false);
         } else {
             columns[1].colored_label(
                 DIM,

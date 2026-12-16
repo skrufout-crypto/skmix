@@ -306,7 +306,7 @@ impl<H: Host> Application<H> {
         }
         self.host.poll(&mut self.frame);
         if let Some(config) = self.frame.restored.take() {
-            self.console.config = *config;
+            self.console.restore(*config);
         }
         if let Some(message) = self.frame.notice.take() {
             self.console.notify(message);

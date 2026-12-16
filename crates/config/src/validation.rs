@@ -17,6 +17,83 @@ pub struct ConfigError {
     pub message: String,
 }
 
+pub const VIDEO_KBPS: std::ops::RangeInclusive<u32> = 500..=150_000;
+
+impl VideoBackend {
+    /// Rate modes implemented by this adapter. With Auto, negotiation skips
+    /// candidates which cannot implement the requested rate-control family.
+    #[must_use]
+    pub fn supports_rate_control(self, mode: RateControl) -> bool {
+        match mode {
+            RateControl::Cbr | RateControl::Vbr => true,
+            RateControl::Crf => matches!(self, Self::Auto | Self::X264),
+            RateControl::Cqp => matches!(self, Self::Auto | Self::X264 | Self::Nvenc | Self::Amf),
+        }
+    }
+}
+
+impl VideoEncodeProfile {
+    /// Two seconds of VBV at most, within schema v1's absolute rate limit.
+    #[must_use]
+    pub fn cbr_buffer_limit(&self) -> u32 {
+        self.bitrate_kbps
+            .saturating_mul(2)
+            .clamp(*VIDEO_KBPS.start(), *VIDEO_KBPS.end())
+    }
+
+    fn sync_cbr(&mut self) {
+        if self.rate_control == RateControl::Cbr {
+            self.max_bitrate_kbps = Some(self.bitrate_kbps);
+            self.vbv_buffer_kbps = Some(if self.manual_vbv {
+                self.vbv_buffer_kbps
+                    .unwrap_or(self.bitrate_kbps)
+                    .clamp(*VIDEO_KBPS.start(), self.cbr_buffer_limit())
+            } else {
+                self.bitrate_kbps
+            });
+        }
+    }
+
+    /// Repair a legacy profile during load, or a programmatic one before opening
+    /// the encoder. Log only numeric limits, never the source configuration.
+    pub fn normalize_cbr(&mut self) -> bool {
+        let old_max = self.max_bitrate_kbps;
+        let old_vbv = self.vbv_buffer_kbps;
+        self.sync_cbr();
+        let changed = self.max_bitrate_kbps != old_max || self.vbv_buffer_kbps != old_vbv;
+        if changed && (old_max.is_some() || old_vbv.is_some()) {
+            tracing::warn!(
+                ?old_max,
+                ?old_vbv,
+                target_kbps = self.bitrate_kbps,
+                vbv_kbps = self.vbv_buffer_kbps,
+                "CBR limits adjusted to the target bitrate"
+            );
+        }
+        changed
+    }
+
+    /// Apply a deliberate bitrate edit, keeping all related limits consistent.
+    ///
+    /// # Errors
+    /// Rejects an out-of-range request without changing any field.
+    pub fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), skmix_core::MediaError> {
+        if !VIDEO_KBPS.contains(&kbps) {
+            return Err(skmix_core::MediaError::InvalidConfig(
+                "video bitrate must be in 500..=150000 kbps".into(),
+            ));
+        }
+        self.bitrate_kbps = kbps;
+        self.sync_cbr();
+        if self.rate_control == RateControl::Vbr
+            && self.max_bitrate_kbps.is_some_and(|max| max < kbps)
+        {
+            self.max_bitrate_kbps = Some(kbps);
+        }
+        Ok(())
+    }
+}
+
 impl AppConfig {
     /// Validate the complete typed session without hardware or network access.
     ///
@@ -146,8 +223,29 @@ impl<'a> Checks<'a> {
             ("vbv_buffer_kbps", profile.vbv_buffer_kbps),
         ] {
             if let Some(value) = bitrate {
-                self.range(format!("{path}.{field}"), value, 500, 150_000);
+                self.range(
+                    format!("{path}.{field}"),
+                    value,
+                    *VIDEO_KBPS.start(),
+                    *VIDEO_KBPS.end(),
+                );
             }
+        }
+        if profile.rate_control == RateControl::Cbr && VIDEO_KBPS.contains(&profile.bitrate_kbps) {
+            self.require(
+                profile
+                    .max_bitrate_kbps
+                    .is_none_or(|max| max == profile.bitrate_kbps),
+                format!("{path}.max_bitrate_kbps"),
+                "CBR maximum must equal the target bitrate",
+            );
+            self.require(
+                profile
+                    .vbv_buffer_kbps
+                    .is_none_or(|vbv| vbv <= profile.cbr_buffer_limit()),
+                format!("{path}.vbv_buffer_kbps"),
+                "CBR buffer must not exceed twice the target bitrate",
+            );
         }
         if let Some(crf) = profile.crf {
             self.require(
@@ -159,14 +257,7 @@ impl<'a> Checks<'a> {
         }
         self.range(format!("{path}.aq_mode"), profile.aq_mode, 0, 3);
         self.require(
-            !matches!(
-                (profile.backend, profile.rate_control),
-                (VideoBackend::Qsv, RateControl::Cqp)
-                    | (
-                        VideoBackend::Nvenc | VideoBackend::Qsv | VideoBackend::Amf,
-                        RateControl::Crf
-                    )
-            ),
+            profile.backend.supports_rate_control(profile.rate_control),
             format!("{path}.rate_control"),
             "rate control unsupported by selected backend",
         );

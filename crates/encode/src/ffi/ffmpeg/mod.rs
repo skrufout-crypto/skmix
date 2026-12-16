@@ -8,11 +8,18 @@ use std::{
 };
 
 mod audio;
+mod live;
+mod rate;
+mod remote;
 mod storage;
+mod vaapi;
 mod video;
+#[cfg(windows)]
+mod vui;
 
 pub use audio::AudioEncoder;
-pub use video::{probe_available_encoders, VideoEncoder};
+pub use live::VideoEncoder;
+pub use video::{probe_available_encoders, refresh_available_encoders};
 
 struct Codec {
     descriptor: *const av::AVCodec,
@@ -24,6 +31,10 @@ struct Codec {
     output: StreamKind,
     sequence: u64,
     flushed: bool,
+    rejected_input: bool,
+    upload: Option<vaapi::Upload>,
+    #[cfg(windows)]
+    vui: Option<vui::Vui>,
 }
 
 impl Drop for Codec {
@@ -73,6 +84,10 @@ impl Codec {
                 output,
                 sequence: 0,
                 flushed: false,
+                rejected_input: false,
+                upload: None,
+                #[cfg(windows)]
+                vui: None,
             }
         };
         if result.ctx.is_null() || result.frame.is_null() || result.packet.is_null() {
@@ -91,7 +106,7 @@ impl Codec {
         unsafe { &mut *self.frame }
     }
 
-    fn set(&mut self, key: &'static str, value: &str) -> Result<(), MediaError> {
+    fn set(&mut self, key: &'static str, value: &str) -> Result<bool, MediaError> {
         let k = CString::new(key).map_err(|_| MediaError::UnsupportedFormat)?;
         let v = CString::new(value).map_err(|_| MediaError::UnsupportedFormat)?;
         // SAFETY: The codec context has a valid AVClass and both strings
@@ -108,14 +123,14 @@ impl Codec {
         // Retain every other requested option instead of downgrading the preset.
         if rc == av::AVERROR_OPTION_NOT_FOUND && key == "cbr_padding" {
             tracing::warn!("NVENC CBR padding unavailable in this FFmpeg build");
-            return Ok(());
+            return Ok(false);
         }
         if rc < 0 {
             return Err(MediaError::InvalidConfig(format!(
                 "unsupported encoder option {key} ({rc})"
             )));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn open(&mut self) -> Result<(), MediaError> {
@@ -162,12 +177,19 @@ impl Codec {
         }
         let frame = if flush {
             ptr::null()
+        } else if self.upload.is_some() {
+            let pool = self.context().hw_frames_ctx;
+            self.upload
+                .as_mut()
+                .ok_or(MediaError::UnsupportedFormat)?
+                .transfer(pool, self.frame)?
         } else {
             self.frame.cast_const()
         };
         // SAFETY: Live open context, initialized writable frame or a single
         // null drain marker. FFmpeg retains its own references on success.
         let rc = unsafe { av::avcodec_send_frame(self.ctx, frame) };
+        self.rejected_input = rc < 0 && !flush;
         check(rc, "submitting frame")?;
         self.flushed = flush;
         loop {
@@ -178,6 +200,10 @@ impl Codec {
                 break;
             }
             check(rc, "receiving packet")?;
+            #[cfg(windows)]
+            if let Some(vui) = &mut self.vui {
+                vui.apply(self.packet)?;
+            }
             // SAFETY: Successful receive initializes a live packet whose
             // data remains valid up to the next receive/unref.
             let pkt = unsafe { &*self.packet };

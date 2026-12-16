@@ -30,8 +30,15 @@ struct Destination {
     queue: PacketQueue,
 }
 
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone)]
 pub struct EncoderStats {
+    pub effective: Option<Arc<skmix_core::EffectiveEncodeProfile>>,
+    pub target_kbps: u32,
+    pub actual_kbps: u32,
+    pub reconfig_mode: Option<skmix_core::BitrateReconfigMode>,
+    pub changes: u64,
+    pub reconfig_failures: u64,
+    pub pending: bool,
     pub active: bool,
     pub backend: Option<VideoBackend>,
     pub aac: &'static str,
@@ -53,7 +60,7 @@ pub struct EncoderStats {
     pub max_delay_frames: u64,
 }
 
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone)]
 pub struct EncodeStats {
     pub active_video_encoders: u8,
     pub active_aac_encoders: u8,
@@ -62,6 +69,7 @@ pub struct EncodeStats {
 }
 
 enum Work {
+    Preroll(Sender<Result<(), MediaError>>),
     Video(VideoFrame, Instant, bool),
     Audio(aac::Unit),
 }
@@ -102,6 +110,8 @@ struct Lane {
     boundary: Mutex<RecordBoundary>,
     meter: Mutex<EncoderStats>,
     key: AtomicBool,
+    // Coalesce edits without consuming a video/audio slot.
+    requested: Mutex<Option<crate::BitrateRequest>>,
     lost_v: AtomicU64,
     lost_a: AtomicU64,
     clips: AtomicU64,
@@ -140,7 +150,10 @@ impl Lane {
     }
 
     fn stats(&self) -> EncoderStats {
-        let mut stats = *self.meter.lock();
+        let requested = self.requested.lock();
+        let mut stats = self.meter.lock().clone();
+        stats.pending |= requested.is_some();
+        drop(requested);
         stats.active &= self.tx.read().is_some();
         stats.dropped_video = self.lost_v.load(Ordering::Relaxed);
         stats.clipped_samples = self.clips.load(Ordering::Relaxed);
@@ -285,6 +298,86 @@ impl EncodePipeline {
         }
     }
 
+    /// Warm up cold QSV devices after GPU setup and before starting the clock.
+    /// # Errors
+    /// Reports lost workers, startup timeout or an encoder error.
+    pub fn preroll(&self) -> Result<(), MediaError> {
+        for lane in &self.handle.lanes {
+            let stats = lane.stats();
+            if stats.active && stats.backend == Some(VideoBackend::Qsv) {
+                let (ack, result) = bounded(1);
+                lane.tx
+                    .read()
+                    .as_ref()
+                    .ok_or(MediaError::Disconnected)?
+                    .try_send(Work::Preroll(ack))
+                    .map_err(|e| match e {
+                        TrySendError::Full(_) => MediaError::QueueFull,
+                        TrySendError::Disconnected(_) => MediaError::Disconnected,
+                    })?;
+                result
+                    .recv_timeout(Duration::from_secs(3))
+                    .map_err(|_| MediaError::Timeout)??;
+            }
+        }
+        Ok(())
+    }
+
+    /// Queue a frame-boundary change on the shared stream lane.
+    /// # Errors
+    /// Rejects invalid targets and inactive workers.
+    pub fn set_stream_bitrate_kbps(&self, kbps: u32) -> Result<(), MediaError> {
+        self.set_rate(0, kbps)
+    }
+
+    /// The independent archive is never implicitly routed to the shared stream.
+    /// # Errors
+    /// Rejects invalid targets and missing independent recording workers.
+    pub fn set_record_bitrate_kbps(&self, kbps: u32) -> Result<(), MediaError> {
+        self.set_rate(1, kbps)
+    }
+
+    fn set_rate(&self, index: usize, kbps: u32) -> Result<(), MediaError> {
+        let mut rates = [None; 2];
+        rates[index] = Some(crate::BitrateRequest {
+            kbps,
+            buffer: crate::BufferRequest::Keep,
+        });
+        self.request_rates(rates)
+    }
+
+    /// Check both owners before dispatching either edit from one settings form.
+    /// No attach or detach can interleave with these checks.
+    /// # Errors
+    /// Invalid targets and unavailable lanes leave both requests untouched.
+    pub fn request_rates(
+        &self,
+        rates: [Option<crate::BitrateRequest>; 2],
+    ) -> Result<(), MediaError> {
+        let ctrl = self.control.lock();
+        for (index, rate) in rates.iter().enumerate() {
+            let Some(edit) = rate else { continue };
+            if !(500..=150_000).contains(&edit.kbps) {
+                return Err(MediaError::InvalidConfig(
+                    "bitrate outside 500..150000 kbps".into(),
+                ));
+            }
+            if ctrl.stopped
+                || ctrl.workers[index]
+                    .as_ref()
+                    .is_none_or(|worker| worker.failed(&self.handle.lanes[index]))
+            {
+                return Err(MediaError::Disconnected);
+            }
+        }
+        for (lane, rate) in self.handle.lanes.iter().zip(rates) {
+            if let Some(edit) = rate {
+                *lane.requested.lock() = Some(edit);
+            }
+        }
+        Ok(())
+    }
+
     /// Stage new profiles for the next codec startup. Existing lanes and
     /// active recording subscriptions retain their original identities.
     /// # Errors
@@ -386,7 +479,11 @@ impl EncodePipeline {
         )?;
         let slot = &mut ctrl.workers[index];
         let (config, tx) = if let Some(worker) = slot {
-            (worker.config.clone(), None)
+            {
+                let mut config = worker.config.clone();
+                config.video_kbps = lane.meter.lock().target_kbps;
+                (config, None)
+            }
         } else {
             let (worker, tx) =
                 spawn(lane, profile.clone(), self.fps, audio, index).inspect_err(|_| {
@@ -564,15 +661,19 @@ fn spawn(
     index: usize,
 ) -> Result<(Worker, Sender<Work>), MediaError> {
     // Each pending video tick can also produce a packet on three buses.
-    let (tx, rx) = bounded(MAX_PENDING * 4);
+    let depth = match profile.backend {
+        VideoBackend::Qsv | VideoBackend::Auto => 32,
+        _ => MAX_PENDING,
+    };
+    let (tx, rx) = bounded(depth * 4);
     let (startup, ready) = bounded(1);
     let shared = lane.clone();
     let join = thread::Builder::new()
         .name(["stream-encoder", "record-encoder"][index].into())
         .spawn(move || {
             let video = VideoEncoder::new(&profile, fps)?;
-            let mut meter = Meter::new(profile.backend, &video, &audio, fps);
-            *shared.meter.lock() = meter.stats;
+            let mut meter = Meter::new(video.backend(), &video, &audio, fps);
+            *shared.meter.lock() = meter.stats.clone();
             startup
                 .send(CodecConfig {
                     fps,
@@ -584,13 +685,14 @@ fn spawn(
                 .map_err(|_| MediaError::Disconnected)?;
             let result = run(&shared, &rx, video, &mut meter);
             meter.stats.active = false;
-            *shared.meter.lock() = meter.stats;
+            *shared.meter.lock() = meter.stats.clone();
             if let Err(ref error) = result {
                 tracing::error!(%error,"encoder worker stopped");
             }
             result
         })?;
     if let Ok(config) = ready.recv() {
+        *lane.requested.lock() = None;
         lane.lost_v.store(0, Ordering::Relaxed);
         lane.lost_a.store(0, Ordering::Relaxed);
         lane.clips.store(0, Ordering::Relaxed);
@@ -618,14 +720,31 @@ fn run(
     for event in rx {
         match event {
             Work::Video(frame, at, key) => {
+                if !video.reconfig_pending() {
+                    let requested = lane.requested.try_lock().and_then(|mut slot| {
+                        let edit = slot.take()?;
+                        lane.meter.lock().pending = true;
+                        Some(edit)
+                    });
+                    if let Some(rate) = requested {
+                        if let Err(error) = video.request_rate(rate) {
+                            meter.reject_rate();
+                            tracing::warn!(?rate, %error, "encoder kept previous bitrate");
+                        }
+                    }
+                }
                 meter.begin(frame.pts, at);
                 let start = Instant::now();
                 video.encode(&frame, key, |pkt| meter.video(lane, pkt))?;
+                meter.sync_rate(&video);
                 meter.frame_done(start.elapsed());
             }
             Work::Audio(unit) => meter.audio(lane, unit),
+            Work::Preroll(ack) => {
+                let _ = ack.send(video.preroll());
+            }
         }
-        *lane.meter.lock() = meter.stats;
+        *lane.meter.lock() = meter.stats.clone();
     }
     video.flush(|pkt| meter.video(lane, pkt))?;
     meter.finish(lane);

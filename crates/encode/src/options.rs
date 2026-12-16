@@ -4,6 +4,9 @@ use skmix_core::MediaError;
 #[cfg(test)]
 mod tests;
 
+mod negotiation;
+pub(crate) use negotiation::{negotiate, Candidate, ORDER};
+
 pub(crate) type Options = Vec<(&'static str, String)>;
 
 /// Translate profile fields to libavcodec private options. Generic bitrate,
@@ -38,8 +41,30 @@ pub(crate) fn video_options(
         Nvenc => nvenc(p, compatible),
         Qsv => qsv(p, compatible),
         Amf => amf(p),
+        VideoBackend::MediaFoundation | VideoBackend::Vaapi => system(p, compatible),
+        VideoBackend::Auto => Err(MediaError::UnsupportedFormat),
     }
 }
+fn system(p: &VideoEncodeProfile, compatible: bool) -> Result<Options, MediaError> {
+    let cbr = match p.rate_control {
+        RateControl::Cbr => true,
+        RateControl::Vbr => false,
+        _ => return Err(MediaError::UnsupportedFormat),
+    };
+    if p.backend == VideoBackend::MediaFoundation {
+        let mut args = vec![
+            ("hw_encoding", "1".into()),
+            ("rate_control", if cbr { "cbr" } else { "pc_vbr" }.into()),
+        ];
+        if !compatible {
+            args.push(("scenario", "live_streaming".into()));
+        }
+        Ok(args)
+    } else {
+        Ok(vec![("rc_mode", if cbr { "CBR" } else { "VBR" }.into())])
+    }
+}
+
 fn x264(p: &VideoEncodeProfile) -> Result<Options, MediaError> {
     use RateControl::{Cbr, Cqp, Crf, Vbr};
     let qp = p.crf.unwrap_or(21.0).round().to_string();
@@ -74,13 +99,17 @@ fn x264(p: &VideoEncodeProfile) -> Result<Options, MediaError> {
     ));
     args.push((
         "x264-params",
-        "force-cfr=1:scenecut=0:open-gop=0:annexb=1".into(),
+        // A fixed NAL HRD freezes libx264's VBV at open time. The separate
+        // filler switch keeps strict CBR while allowing x264_encoder_reconfig.
+        format!(
+            "force-cfr=1:scenecut=0:open-gop=0:annexb=1:filler={}",
+            u8::from(p.rate_control == Cbr)
+        ),
     ));
     match p.rate_control {
-        Cbr => args.push(("nal-hrd", "cbr".into())),
         Crf => args.push(("crf", p.crf.unwrap_or(20.0).to_string())),
         Cqp => args.push(("qp", qp)),
-        Vbr => {}
+        Cbr | Vbr => {}
     }
 
     Ok(args)
@@ -100,7 +129,7 @@ fn nvenc(p: &VideoEncodeProfile, compatible: bool) -> Result<Options, MediaError
     if !matches!(speed, "p1" | "p2" | "p3" | "p4" | "p5" | "p6" | "p7") {
         return Err(MediaError::InvalidConfig("invalid NVENC preset".into()));
     }
-    args.push(("preset", if compatible { "medium" } else { speed }.into()));
+    args.push(("preset", if compatible { "p4" } else { speed }.into()));
     args.push(("forced-idr", "1".into()));
     args.push((
         "rc",
