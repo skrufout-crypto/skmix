@@ -95,6 +95,14 @@ impl Runtimes {
 }
 
 type Source = Option<Box<dyn VideoInput>>;
+
+/// Building an adapter may fail before the live channel needs to be touched.
+/// Only an activation must be added to the controller's rollback list.
+pub(crate) struct PreparedInput {
+    pub id: ChannelId,
+    source: Source,
+}
+
 pub(crate) struct Channels {
     pub pools: Pools,
     sources: [Source; 4],
@@ -112,7 +120,8 @@ impl Channels {
         let mut receivers = Vec::with_capacity(4);
         for id in ChannelId::ALL {
             let input = &config.inputs[id.index()];
-            let rx = if let Ok(rx) = this.start(id, input) {
+            let prepared = this.prepare_input(id, input);
+            let rx = if let Ok(rx) = prepared.and_then(|candidate| this.activate(candidate)) {
                 rx
             } else {
                 tracing::warn!(channel = id.get() + 1, "Input unavailable at startup");
@@ -134,24 +143,64 @@ impl Channels {
         let rx = receivers.try_into().map_err(|_| MediaError::Disconnected)?;
         Ok((this, rx))
     }
-    pub fn start(
+    pub fn attached(&self, id: ChannelId) -> bool {
+        self.sources[id.index()].is_some()
+    }
+
+    pub fn prepare_input(
         &mut self,
         id: ChannelId,
         channel: &InputChannelConfig,
-    ) -> Result<InputReceiver, MediaError> {
+    ) -> Result<PreparedInput, MediaError> {
         self.runtimes.prepare(&channel.source)?;
+        let source = inputs::from_channel_config(
+            id,
+            self.pools.sources[id.index()].clone(),
+            channel,
+            self.fps,
+        )?;
+        Ok(PreparedInput { id, source })
+    }
+
+    pub fn activate(&mut self, input: PreparedInput) -> Result<InputReceiver, MediaError> {
+        let PreparedInput {
+            id,
+            source: mut next,
+        } = input;
         let i = id.index();
-        let mut next =
-            inputs::from_channel_config(id, self.pools.sources[i].clone(), channel, self.fps)?;
         let (tx, rx) = InputSender::new(24);
         rx.video.set_consumer_rate(Some(self.fps));
-        if let Some(mut old) = self.sources[i].take() {
+        if let Some(old) = &mut self.sources[i] {
             old.stop()?;
         }
+        self.sources[i] = None;
         if let Some(input) = next.as_mut() {
             input.start(tx)?;
         }
         self.sources[i] = next;
+        Ok(rx)
+    }
+
+    /// Do not try to open hardware during rollback if it was unavailable
+    /// before the edit. Preserve the error slate until the next explicit retry.
+    pub fn restore(
+        &mut self,
+        id: ChannelId,
+        channel: &InputChannelConfig,
+        was_attached: bool,
+    ) -> Result<InputReceiver, MediaError> {
+        if was_attached {
+            let input = self.prepare_input(id, channel)?;
+            return self.activate(input);
+        }
+        if let Some(old) = &mut self.sources[id.index()] {
+            old.stop()?;
+        }
+        self.sources[id.index()] = None;
+        let (tx, rx) = InputSender::new(24);
+        if !matches!(channel.source, InputSourceConfig::Disabled) {
+            tx.set_status(skmix_core::InputStatus::Error("Input unavailable".into()));
+        }
         Ok(rx)
     }
     pub fn stop(&mut self) -> Result<(), MediaError> {

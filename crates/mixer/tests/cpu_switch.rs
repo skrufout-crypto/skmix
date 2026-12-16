@@ -276,6 +276,9 @@ fn missing_png_expires_to_black_then_same_sequence_recovers_and_signal_loss_is_i
         engine.set_uyvy(packed);
         let job = engine.render(tick, &inputs).unwrap().unwrap();
         assert_eq!(job.slates, [level == 16, true, true, true]);
+        let mut snapshot = TelemetrySnapshot::new(engine.program(), project.fps);
+        engine.snapshot(&mut snapshot);
+        assert_eq!(snapshot.inputs[0].0 == InputStatus::SignalLost, level == 16);
         assert_eq!(engine.metrics().uploads[0], if i < 3 { 1 } else { 2 });
         if i == 1 {
             assert_eq!(engine.metrics().repeats[0], 1);

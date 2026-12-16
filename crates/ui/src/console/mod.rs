@@ -1,3 +1,4 @@
+mod profiles;
 mod settings;
 mod sound;
 mod video;
@@ -7,17 +8,21 @@ use std::time::{Duration, Instant};
 
 use egui::{vec2, CentralPanel, Context, Event, Key, Rect, Ui};
 use outputs::hdmi_out::HdmiMonitor;
-use skmix_config::{AppConfig, InputChannelConfig};
+use skmix_config::{AppConfig, InputChannelConfig, OutputsConfig};
 use skmix_core::{ChannelId, ControlCommand, OutputId, OutputStatus};
 use widgets::{
     cell, clock, edge, key, left, number, BACK, BLUE, BORDER, DIM, FACE, HEAD, INK, PANEL,
 };
 
 use crate::{diagnostics, replace_input, running, shortcut, Action, Frame, StopGuard};
+use profiles::{active, set_enabled};
 use settings::Settings;
 
 pub(crate) struct Console {
     pub config: AppConfig,
+    /// Connection parameters pinned at Start. The session can already
+    /// describe the next connection while the previous one is on air.
+    started: OutputsConfig,
     pub monitors: Vec<HdmiMonitor>,
     pub adapter_name: String,
     pub actions: Vec<Action>,
@@ -31,6 +36,7 @@ pub(crate) struct Console {
 impl Console {
     pub fn new(config: AppConfig) -> Self {
         Self {
+            started: config.outputs.clone(),
             config,
             monitors: Vec::new(),
             adapter_name: String::new(),
@@ -108,26 +114,20 @@ impl Console {
     }
 
     fn output(&mut self, id: OutputId, status: &OutputStatus) {
-        let Some(command) = self.stop.click(id, status, Instant::now()) else {
+        let is_active = active(&self.config.outputs, id, status);
+        let Some(command) = self.stop.click_active(id, is_active, Instant::now()) else {
             return;
         };
         let on = matches!(command, ControlCommand::StartOutput(_));
-        let mut outputs = self.config.outputs.clone();
-        match id {
-            OutputId::Rtmp1 | OutputId::Rtmp2 => outputs.rtmp[id.index()].enabled = on,
-            OutputId::Recorder => outputs.recording.enabled = on,
-            OutputId::Srt => outputs.srt.enabled = on,
-            OutputId::Ndi => outputs.ndi.enabled = on,
-            OutputId::Sdi => outputs.sdi.enabled = on,
-            OutputId::Hdmi => outputs.hdmi.enabled = on,
-        }
-        let old = std::mem::replace(&mut self.config.outputs, outputs);
+        let old = self.config.outputs.enabled(id);
+        set_enabled(&mut self.config.outputs, id, on);
         if on {
             if let Some(error) = diagnostics(&self.config).into_iter().next() {
-                self.config.outputs = old;
+                set_enabled(&mut self.config.outputs, id, old);
                 self.notify(error);
                 return;
             }
+            profiles::capture(&mut self.started, &self.config.outputs, id);
         }
         self.control(command);
     }

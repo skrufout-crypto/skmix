@@ -48,7 +48,16 @@ impl StopGuard {
         status: &OutputStatus,
         now: Instant,
     ) -> Option<ControlCommand> {
-        if !running(status) {
+        self.click_active(id, running(status), now)
+    }
+
+    pub(crate) fn click_active(
+        &mut self,
+        id: OutputId,
+        active: bool,
+        now: Instant,
+    ) -> Option<ControlCommand> {
+        if !active {
             self.clear();
             return Some(ControlCommand::StartOutput(id));
         }

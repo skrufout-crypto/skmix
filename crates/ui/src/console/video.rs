@@ -1,4 +1,4 @@
-use super::widgets::BORDER;
+use super::{profiles, widgets::BORDER};
 use super::{
     sound::{meters, route},
     widgets::{
@@ -7,9 +7,8 @@ use super::{
     },
     Console,
 };
-use crate::{native::Viewport, running, Frame};
+use crate::{native::Viewport, Frame};
 use egui::{pos2, vec2, Color32, Rect, Stroke, StrokeKind, Ui};
-use skmix_config::{RecordingContainer, SdiOutputTarget};
 use skmix_core::{ChannelId, ControlCommand, InputStatus, OutputId, OutputStatus};
 use std::time::Instant;
 
@@ -238,7 +237,7 @@ impl Console {
         let now = Instant::now();
         for (n, id) in (0u8..).zip(OutputId::ALL) {
             let (status, _) = &frame.snapshot.outputs[id.index()];
-            let on = running(status);
+            let on = profiles::active(&self.config.outputs, id, status);
             let (badge, color) = match status {
                 OutputStatus::Stopped => ("OFF", DIM),
                 OutputStatus::Starting => ("START", AMBER),
@@ -290,12 +289,7 @@ impl Console {
             } else {
                 left(ui, info, first, 13., detail_color);
             }
-            ui.interact(
-                info,
-                ui.make_persistent_id(("details", id)),
-                egui::Sense::hover(),
-            )
-            .on_hover_text(details);
+            self.details_hint(ui, info, id, on, details);
             let current = self.config.outputs.audio_bus(id);
             if let Some(bus) = route(ui, cell(right - 175., y - 13., 93., 26.), n, current) {
                 self.control(ControlCommand::SetOutputAudioBus(id, bus));
@@ -319,10 +313,41 @@ impl Console {
         }
     }
 
+    fn details_hint(&mut self, ui: &Ui, info: Rect, id: OutputId, on: bool, details: String) {
+        let pending = on && profiles::pending(&mut self.started, &self.config.outputs, id);
+        if pending {
+            let mark = cell(info.left() - 5., info.top() + 6., 2., info.height() - 12.);
+            ui.painter().rect_filled(mark, 1, AMBER);
+        }
+        ui.interact(
+            info,
+            ui.make_persistent_id(("details", id)),
+            egui::Sense::hover(),
+        )
+        .on_hover_ui(|ui| {
+            ui.label(details);
+            if pending {
+                let live = profiles::label(&self.started, id);
+                let next = profiles::label(&self.config.outputs, id);
+                ui.label(format!("Сейчас · {live}"));
+                if live == next {
+                    ui.colored_label(AMBER, "Новые параметры применятся при следующем запуске.");
+                } else {
+                    ui.colored_label(AMBER, format!("Следующий запуск · {next}"));
+                }
+            }
+        });
+    }
+
     fn details(&self, frame: &Frame, id: OutputId) -> (String, bool) {
         let snap = &frame.snapshot;
-        let (_, m) = &snap.outputs[id.index()];
-        let outputs = &self.config.outputs;
+        let (status, m) = &snap.outputs[id.index()];
+        let outputs = if id != OutputId::Hdmi && profiles::active(&self.config.outputs, id, status)
+        {
+            &self.started
+        } else {
+            &self.config.outputs
+        };
         let mut warning = m.dropped_count > 0;
         let message = match id {
             OutputId::Rtmp1 | OutputId::Rtmp2 => {
@@ -330,10 +355,7 @@ impl Console {
             }
             OutputId::Recorder => {
                 let rec = &snap.recording;
-                let kind = match outputs.recording.container {
-                    RecordingContainer::Mkv => "MKV",
-                    RecordingContainer::FragmentedMp4 => "fMP4",
-                };
+                let kind = profiles::label(outputs, id);
                 warning |= rec.low_space
                     || (rec.path.is_some() && rec.free_bytes < 2 * 1024 * 1024 * 1024);
                 let free = if rec.path.is_some() {
@@ -352,25 +374,72 @@ impl Console {
                 "{:?}  {:.0} ms  {:.2}%",
                 outputs.srt.mode, snap.srt.rtt_ms, snap.srt.loss_pct
             ),
-            OutputId::Ndi => outputs.ndi.sender_name.clone(),
+            OutputId::Ndi | OutputId::Hdmi => profiles::label(outputs, id),
             OutputId::Sdi => {
-                let port = match outputs.sdi.target {
-                    SdiOutputTarget::DeckLink { device_index, .. } => {
-                        format!("DeckLink {}", device_index.saturating_add(1))
-                    }
-                    SdiOutputTarget::AjaCorvid {
-                        device_index,
-                        sdi_channel,
-                        ..
-                    } => format!("AJA {} · CH {sdi_channel}", device_index.saturating_add(1)),
-                };
+                let port = profiles::label(outputs, id);
                 format!(
                     "{port}   Q {}   Δ {}",
                     frame.sdi_depth, snap.sdi_drift_corrections
                 )
             }
-            OutputId::Hdmi => format!("Дисплей #{}", outputs.hdmi.monitor_index),
         };
         (message, warning)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{profiles, Console, Frame};
+    use skmix_config::{AppConfig, RecordingContainer, SrtMode};
+    use skmix_core::{AudioBusId, OutputId, OutputStatus};
+
+    #[test]
+    fn live_labels_follow_transport_start_while_buses_follow_the_current_session() {
+        let mut cfg = AppConfig::default();
+        cfg.outputs.recording.container = RecordingContainer::Mkv;
+        cfg.outputs.srt.mode = SrtMode::Caller;
+        cfg.outputs.ndi.sender_name = "Live".into();
+        let mut frame = Frame::new(&cfg);
+        let mut console = Console::new(cfg);
+        let desired = &mut console.config.outputs;
+        desired.recording.container = RecordingContainer::FragmentedMp4;
+        desired.srt.mode = SrtMode::Listener;
+        desired.ndi.sender_name = "Next".into();
+        desired.rtmp[0].stream_key = "private-test-value".into();
+        desired.set_audio_bus(OutputId::Rtmp2, AudioBusId::BusA);
+        assert!(profiles::pending(
+            &mut console.started,
+            desired,
+            OutputId::Rtmp1
+        ));
+        assert!(!profiles::label(desired, OutputId::Rtmp1).contains("private-test-value"));
+        assert!(!profiles::pending(
+            &mut console.started,
+            desired,
+            OutputId::Rtmp2
+        ));
+        for (id, current, next) in [
+            (OutputId::Recorder, "MKV", "fMP4"),
+            (OutputId::Srt, "Caller", "Listener"),
+            (OutputId::Ndi, "Live", "Next"),
+        ] {
+            frame.snapshot.outputs[id.index()].0 = OutputStatus::Running;
+            assert!(console.details(&frame, id).0.starts_with(current));
+            assert!(profiles::pending(
+                &mut console.started,
+                &console.config.outputs,
+                id
+            ));
+            frame.snapshot.outputs[id.index()].0 = OutputStatus::Stopped;
+            assert!(console.details(&frame, id).0.starts_with(next));
+            console.output(id, &OutputStatus::Stopped);
+            frame.snapshot.outputs[id.index()].0 = OutputStatus::Starting;
+            assert!(console.details(&frame, id).0.starts_with(next));
+            assert!(!profiles::pending(
+                &mut console.started,
+                &console.config.outputs,
+                id
+            ));
+        }
     }
 }

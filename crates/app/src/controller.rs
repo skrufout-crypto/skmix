@@ -5,13 +5,13 @@ use crate::{
 };
 use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::Mutex;
-use skmix_config::{save_atomic, AppConfig, InputChannelConfig};
+use skmix_config::{save_atomic, AppConfig, InputChannelConfig, InputSourceConfig};
 use skmix_core::{
-    AudioBusId, AudioInputId, ChannelId, ControlCommand, MediaError, OutputId, OutputStatus,
-    TelemetrySnapshot,
+    AudioBusId, AudioInputId, ChannelId, ControlCommand, InputReceiver, InputStatus, MediaError,
+    OutputId, OutputStatus, TelemetrySnapshot,
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -19,6 +19,14 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+const SDI_LOCKED: &str = "Сначала остановите выход SDI, затем измените его настройки.";
+const ROLLBACK_FAILED: &str =
+    "Не удалось полностью восстановить настройки. Проверьте источники и шины.";
+
+#[cfg(test)]
+#[path = "controller_tests.rs"]
+mod tests;
 
 /// No credentials, frame payloads or native handles are logged.
 pub struct Launch {
@@ -47,6 +55,9 @@ pub enum Request {
     Apply(Box<AppConfig>),
     #[cfg(feature = "gui")]
     Discover,
+    /// Ordered behind accepted edits, including those still in the queue.
+    #[cfg(feature = "gui")]
+    Restore,
     #[cfg(feature = "lab")]
     RestartSrt,
     #[cfg(feature = "gui")]
@@ -185,6 +196,7 @@ struct Session {
     monitor: Monitor,
     state: Arc<Mutex<Panel>>,
     errors: [bool; 7],
+    headless_error: bool,
     #[cfg(feature = "gui")]
     discovery: Option<JoinHandle<()>>,
 }
@@ -265,6 +277,7 @@ impl Session {
                 monitor,
                 state,
                 errors,
+                headless_error: false,
                 #[cfg(feature = "gui")]
                 discovery: None,
             },
@@ -324,13 +337,21 @@ impl Session {
                 "retained frame leases after shutdown".into(),
             ));
         }
+        if self.headless_error {
+            return Err(MediaError::Fatal(
+                "output failed during headless session".into(),
+            ));
+        }
         Ok(summary)
     }
 
     fn publish(&mut self, final_sample: bool) -> u64 {
         let mut next = self.program.telemetry.snapshot();
         #[cfg(feature = "ffmpeg")]
-        if self.broadcast.service(&mut next).is_err() {
+        let service_failed = self.broadcast.service(&mut next).is_err();
+        #[cfg(not(feature = "ffmpeg"))]
+        let service_failed = false;
+        if service_failed {
             self.state.lock().notice = Some("Ошибка выхода. Проверьте подключение.");
         }
         #[cfg(all(feature = "ffmpeg", any(feature = "decklink", feature = "aja-ntv2")))]
@@ -349,6 +370,9 @@ impl Session {
         if win.hdmi {
             next.outputs[OutputId::Hdmi.index()].0 = OutputStatus::Running;
         }
+        if !self.options.graphical {
+            self.headless_error |= output_failure(&self.cfg, &next, service_failed);
+        }
         let ticks = next.clock.ticks;
         self.monitor.sample(&next, win, depth, final_sample);
         let mut state = self.state.lock();
@@ -358,13 +382,14 @@ impl Session {
     }
 
     fn persist(&mut self) -> bool {
-        self.save_at = None;
-        if let Some(path) = &self.options.session {
-            if save_atomic(path, &self.cfg).is_err() {
-                self.state.lock().notice = Some("Не удалось сохранить конфигурацию");
-                tracing::error!("Session save failed");
-                return false;
-            }
+        if !persist_session(
+            &self.cfg,
+            self.options.session.as_deref(),
+            &mut self.save_at,
+        ) {
+            self.state.lock().notice = Some("Не удалось сохранить конфигурацию. Повтор через 1 с.");
+            tracing::error!("Session save failed");
+            return false;
         }
         true
     }
@@ -384,23 +409,39 @@ impl Session {
             Request::Hdmi(_) => "hdmi",
             #[cfg(feature = "gui")]
             Request::Discover => "discovery",
+            #[cfg(feature = "gui")]
+            Request::Restore => "restore",
             #[cfg(feature = "lab")]
             Request::RestartSrt => "restart_srt",
         };
         let res = self.handle(request);
         self.monitor.action(tag, now.elapsed(), res.is_ok());
-        if let Ok(dirty) = res {
-            if dirty {
+        match res {
+            Ok(true) => {
                 self.save_at = Some(Instant::now() + Duration::from_millis(220));
+                // A later accepted edit must not be overwritten by an older
+                // rollback that is still waiting for the GUI to poll.
+                if let Some(pending) = self.state.lock().restored.as_deref_mut() {
+                    pending.clone_from(&self.cfg);
+                }
             }
-        } else {
-            let mut view = self.state.lock();
-            view.notice =
-                Some("Изменения отклонены. Проверьте настройки и доступность устройства.");
-            view.restored = Some(Box::new(self.cfg.clone()));
-            tracing::warn!(action = tag, "Control rejected");
+            Ok(false) => {}
+            Err(error) => {
+                self.restore_ui(match &error {
+                    MediaError::InvalidConfig(reason) if reason == SDI_LOCKED => SDI_LOCKED,
+                    MediaError::Fatal(reason) if reason == ROLLBACK_FAILED => ROLLBACK_FAILED,
+                    _ => "Изменения отклонены. Проверьте настройки и доступность устройства.",
+                });
+                tracing::warn!(action = tag, "Control rejected");
+            }
         }
     }
+    fn restore_ui(&self, message: &'static str) {
+        let mut view = self.state.lock();
+        view.notice = Some(message);
+        view.restored = Some(Box::new(self.cfg.clone()));
+    }
+
     fn handle(&mut self, request: Request) -> Result<bool, MediaError> {
         match request {
             #[cfg(feature = "lab")]
@@ -412,11 +453,11 @@ impl Session {
             Request::ApplyInput(id, input) => {
                 let mut next = self.cfg.clone();
                 next.inputs[id.index()] = input;
-                self.apply(next)?;
+                self.apply(next, Some(id))?;
                 Ok(true)
             }
             Request::Apply(next) => {
-                self.apply(*next)?;
+                self.apply(*next, None)?;
                 Ok(true)
             }
             #[cfg(feature = "gui")]
@@ -428,6 +469,11 @@ impl Session {
                     .map_err(|_| MediaError::QueueFull)?;
                 self.cfg.outputs.hdmi.enabled = enabled;
                 Ok(true)
+            }
+            #[cfg(feature = "gui")]
+            Request::Restore => {
+                self.restore_ui("Очередь занята. Изменение не применено. Повторите действие.");
+                Ok(false)
             }
             #[cfg(feature = "gui")]
             Request::Discover => {
@@ -488,51 +534,72 @@ impl Session {
         }
     }
 
-    fn replace(&mut self, id: ChannelId, channel: &InputChannelConfig) -> Result<(), MediaError> {
-        let r = self.channels.start(id, channel)?;
+    fn publish_input(&self, id: ChannelId, input: InputReceiver) -> Result<(), MediaError> {
         self.program
             .changes
-            .send_timeout(Change::Input(id, r), Duration::from_millis(100))
+            .send_timeout(Change::Input(id, input), Duration::from_millis(100))
             .map_err(|_| MediaError::QueueFull)
     }
-    fn apply(&mut self, mut next: AppConfig) -> Result<(), MediaError> {
-        // Only the explicit output buttons may change on-air state.
-        for id in OutputId::ALL {
-            set_enabled(&mut next, id, self.cfg.outputs.enabled(id));
-        }
-        next.validate()
-            .map_err(|_| MediaError::InvalidConfig("invalid session".into()))?;
+
+    #[cfg(feature = "ffmpeg")]
+    fn configure_live(&mut self, config: &AppConfig) -> Result<(), MediaError> {
+        let mut live = config.clone();
+        live.project.clone_from(&self.launched);
+        self.broadcast.configure(&live)
+    }
+
+    fn apply(&mut self, mut next: AppConfig, manual: Option<ChannelId>) -> Result<(), MediaError> {
+        validate_draft(&self.cfg, &mut next)?;
         let old = self.cfg.clone();
+        let commands = audio_delta(&old, &next);
+        check_space(&self.program.commands, commands.len())?;
+        let mut prepared = Vec::new();
+        for id in ChannelId::ALL {
+            let i = id.index();
+            let retry = manual == Some(id)
+                && (!self.channels.attached(id)
+                    || inactive(&self.program.telemetry.snapshot(), id));
+            if needs_start(&old.inputs[i], &next.inputs[i], retry) {
+                prepared.push(self.channels.prepare_input(id, &next.inputs[i])?);
+            }
+        }
+        check_space(&self.program.changes, prepared.len())?;
+        #[cfg(feature = "ffmpeg")]
+        let configure = old.encode != next.encode
+            || old.outputs != next.outputs
+            || old.audio.aac_bitrate_kbps != next.audio.aac_bitrate_kbps;
         let mut changed = Vec::new();
         let result = (|| {
-            for id in ChannelId::ALL {
-                let i = id.index();
-                if next.inputs[i].source != old.inputs[i].source
-                    || next.inputs[i].audio_channel_pair != old.inputs[i].audio_channel_pair
-                {
-                    changed.push(id);
-                    self.replace(id, &next.inputs[i])?;
-                }
-            }
             #[cfg(feature = "ffmpeg")]
-            {
-                let mut live = next.clone();
-                live.project = self.launched.clone();
-                self.broadcast.configure(&live)?;
+            if configure {
+                self.configure_live(&next)?;
             }
-            for cmd in audio_delta(&old, &next) {
-                self.program
-                    .commands
-                    .send_timeout(cmd, Duration::from_millis(100))
-                    .map_err(|_| MediaError::QueueFull)?;
+            for input in prepared {
+                let id = input.id;
+                changed.push((id, self.channels.attached(id)));
+                let rx = self.channels.activate(input)?;
+                self.publish_input(id, rx)?;
             }
-            Ok(())
+            queue_audio(&self.program.commands, &old, &next, commands)
         })();
-        if result.is_err() {
-            for id in changed {
-                let _ = self.replace(id, &old.inputs[id.index()]);
+        if let Err(error) = result {
+            let mut failed = false;
+            #[cfg(feature = "ffmpeg")]
+            if configure {
+                failed |= self.configure_live(&old).is_err();
             }
-            return result;
+            for (id, attached) in changed.into_iter().rev() {
+                failed |= self
+                    .channels
+                    .restore(id, &old.inputs[id.index()], attached)
+                    .and_then(|input| self.publish_input(id, input))
+                    .is_err();
+            }
+            return Err(if failed {
+                MediaError::Fatal(ROLLBACK_FAILED.into())
+            } else {
+                error
+            });
         }
         self.state.lock().notice = Some(
             if self.launched != next.project
@@ -547,6 +614,79 @@ impl Session {
         Ok(())
     }
 }
+
+fn validate_draft(current: &AppConfig, next: &mut AppConfig) -> Result<(), MediaError> {
+    // Saving a form cannot stop an output or release an active SDI port.
+    if current.outputs.sdi.enabled && current.outputs.sdi.target != next.outputs.sdi.target {
+        return Err(MediaError::InvalidConfig(SDI_LOCKED.into()));
+    }
+    for id in OutputId::ALL {
+        set_enabled(next, id, current.outputs.enabled(id));
+    }
+    next.validate()
+        .map_err(|_| MediaError::InvalidConfig("invalid session".into()))
+}
+
+fn persist_session(cfg: &AppConfig, path: Option<&Path>, due: &mut Option<Instant>) -> bool {
+    let failed = path.is_some_and(|p| save_atomic(p, cfg).is_err());
+    *due = failed.then(|| Instant::now() + Duration::from_secs(1));
+    !failed
+}
+
+fn output_failure(cfg: &AppConfig, snapshot: &TelemetrySnapshot, service_failed: bool) -> bool {
+    service_failed
+        || OutputId::ALL.into_iter().any(|id| {
+            cfg.outputs.enabled(id)
+                && matches!(snapshot.outputs[id.index()].0, OutputStatus::Error(_))
+        })
+}
+
+fn inactive(snapshot: &TelemetrySnapshot, id: ChannelId) -> bool {
+    snapshot.mixer.slates[id.index()]
+        || !matches!(snapshot.inputs[id.index()].0, InputStatus::Active { .. })
+}
+
+fn needs_start(old: &InputChannelConfig, next: &InputChannelConfig, retry: bool) -> bool {
+    old.source != next.source
+        || old.audio_channel_pair != next.audio_channel_pair
+        || (retry && old == next && !matches!(next.source, InputSourceConfig::Disabled))
+}
+
+fn check_space<T>(queue: &Sender<T>, count: usize) -> Result<(), MediaError> {
+    if queue
+        .capacity()
+        .is_some_and(|n| n.saturating_sub(queue.len()) < count)
+    {
+        return Err(MediaError::QueueFull);
+    }
+    Ok(())
+}
+
+fn queue_audio(
+    queue: &Sender<ControlCommand>,
+    old: &AppConfig,
+    next: &AppConfig,
+    commands: Vec<ControlCommand>,
+) -> Result<(), MediaError> {
+    // Cut shares this queue and can make a previously sufficient capacity
+    // check stale. Compensate only the prefix accepted by the audio path.
+    check_space(queue, commands.len())?;
+    let timeout = Duration::from_millis(100);
+    let deadline = Instant::now() + timeout;
+    for (sent, cmd) in commands.into_iter().enumerate() {
+        if queue.send_deadline(cmd, deadline).is_err() {
+            let until = Instant::now() + timeout;
+            for undo in audio_delta(next, old).into_iter().take(sent) {
+                queue
+                    .send_deadline(undo, until)
+                    .map_err(|_| MediaError::Fatal(ROLLBACK_FAILED.into()))?;
+            }
+            return Err(MediaError::QueueFull);
+        }
+    }
+    Ok(())
+}
+
 fn set_enabled(cfg: &mut AppConfig, id: OutputId, on: bool) {
     let out = &mut cfg.outputs;
     match id {

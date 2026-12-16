@@ -279,9 +279,20 @@ fn tones(pool: &FramePool, n: i32) -> [AudioFrame; 3] {
     })
 }
 
-fn tick(pipe: &EncodePipeline, v: &mut VideoFrame, mix: &[AudioFrame; 3], n: i32) {
+fn tick(
+    pipe: &EncodePipeline,
+    pool: &FramePool,
+    v: &mut VideoFrame,
+    mix: &[AudioFrame; 3],
+    n: i32,
+) {
     let deadline = Instant::now() + std::time::Duration::from_secs(8);
-    while pipe.stats().stream.frames + 4 < u64::from(n.unsigned_abs()) {
+    // The test produces PCM much faster than the media clock. Video and AAC
+    // drain independently. Each submitted mix holds three leases. Allow six
+    // history mixes, the current block and up to four mixes in flight.
+    while pipe.stats().stream.frames + 4 < u64::from(n.unsigned_abs())
+        || pool.stats().in_use > 3 * (6 + 1 + 4)
+    {
         assert!(Instant::now() < deadline, "encoder stalled");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -310,7 +321,7 @@ fn three_distinct_aac_streams_match_isolated_codecs_and_share_one_video() {
     let mut refs = AudioBusId::ALL.map(|_| (encode::AudioEncoder::new(192).unwrap(), Vec::new()));
     for n in 0..48 {
         let mix = tones(&pool, n);
-        tick(&pipe, &mut v, &mix, n);
+        tick(&pipe, &pool, &mut v, &mix, n);
         for ((enc, reference), block) in refs.iter_mut().zip(&mix) {
             enc.encode(block, |p| reference.push(p)).unwrap();
         }
@@ -371,6 +382,7 @@ fn hot_subscriptions_preserve_the_aac_grid_when_a_bus_restarts() {
     let mut invalid = tones(&pool, 0);
     invalid[1].pts = Pts90k(1);
     assert!(pipe.try_audio_buses(&invalid).is_err());
+    drop(invalid);
     for n in 0..80 {
         if n == 21 {
             pipe.set_audio_bus(OutputId::Rtmp2, AudioBusId::Master)
@@ -381,7 +393,7 @@ fn hot_subscriptions_preserve_the_aac_grid_when_a_bus_restarts() {
                 .unwrap();
             assert_eq!(pipe.stats().active_aac_encoders, 2);
         }
-        tick(&pipe, &mut v, &tones(&pool, n), n);
+        tick(&pipe, &pool, &mut v, &tones(&pool, n), n);
     }
     pipe.stop().unwrap();
     let mut seq = Vec::new();
@@ -404,6 +416,8 @@ fn hot_subscriptions_preserve_the_aac_grid_when_a_bus_restarts() {
         [AudioBusId::BusA, AudioBusId::Master, AudioBusId::BusA]
     );
     assert_eq!(videos, 80);
+    assert_eq!(pipe.stats().stream.dropped_audio, 0);
+    assert_eq!(pipe.stats().stream.dropped_video, 0);
     println!("AAC BusA -> Master -> cold BusA: continuous 1920 PTS step, 80/80 H264");
 }
 

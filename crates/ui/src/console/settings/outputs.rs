@@ -1,18 +1,56 @@
 use egui::{ComboBox, DragValue, Ui};
 
-use skmix_config::{DeckLinkDuplex, FrameRate, SdiOutputTarget as Target, SdiPixelFormat};
+use skmix_config::{
+    DeckLinkDuplex, FrameRate, OutputsConfig, SdiOutputTarget as Target, SdiPixelFormat,
+};
 use skmix_core::{AudioBusId, OutputId};
 
 use super::{
-    devices, field, group, path, secret, select, text_input, Frame, HdmiMonitor, Settings, DIM,
+    devices, field, group, path, profiles, secret, select, text_input, Frame, HdmiMonitor,
+    Settings, AMBER, DIM, SDI_LOCK,
 };
 
 const NAMES: [&str; 7] = ["RTMP 1", "RTMP 2", "REC", "SRT", "NDI", "SDI", "HDMI"];
 
 impl Settings {
-    pub(super) fn outputs(&mut self, ui: &mut Ui, frame: &Frame, monitors: &[HdmiMonitor]) {
+    pub(super) fn sdi_locked(&self, frame: &Frame) -> bool {
+        let id = OutputId::Sdi;
+        profiles::active(
+            &self.draft.outputs,
+            id,
+            &frame.snapshot.outputs[id.index()].0,
+        )
+    }
+
+    pub(super) fn outputs(
+        &mut self,
+        ui: &mut Ui,
+        frame: &Frame,
+        monitors: &[HdmiMonitor],
+        started: &OutputsConfig,
+    ) {
         self.project(ui, frame);
         self.select_output(ui);
+        let status = &frame.snapshot.outputs[self.output.index()].0;
+        if profiles::active(&self.draft.outputs, self.output, status) {
+            match self.output {
+                OutputId::Sdi => {
+                    ui.colored_label(AMBER, SDI_LOCK);
+                }
+                OutputId::Hdmi => {
+                    ui.colored_label(
+                        DIM,
+                        "Смена дисплея и звука HDMI применяется сразу после сохранения.",
+                    );
+                }
+                id => {
+                    let live = profiles::label(started, id);
+                    ui.add(egui::Label::new(format!("Сейчас · {live}")).truncate())
+                        .on_hover_text(live);
+                    ui.colored_label(AMBER, "Параметры ниже применятся при следующем запуске выхода. Аудиошина меняется сразу.");
+                }
+            }
+        }
         self.fields(ui, frame, monitors);
         group(ui, "Запуск и остановка выполняются с панели выходов");
     }
@@ -83,6 +121,7 @@ impl Settings {
     }
 
     fn fields(&mut self, ui: &mut Ui, frame: &Frame, monitors: &[HdmiMonitor]) {
+        let lock_sdi = self.sdi_locked(frame);
         ui.push_id(self.output, |ui| {
             let outputs = &mut self.draft.outputs;
             let mut bus = outputs.audio_bus(self.output);
@@ -141,7 +180,11 @@ impl Settings {
                 OutputId::Ndi => field(ui, "Имя отправителя", |ui| {
                     text_input(ui, &mut outputs.ndi.sender_name, 450.);
                 }),
-                OutputId::Sdi => sdi(ui, &frame.devices, &mut outputs.sdi.target),
+                OutputId::Sdi => {
+                    ui.add_enabled_ui(!lock_sdi, |ui| {
+                        sdi(ui, &frame.devices, &mut outputs.sdi.target);
+                    });
+                }
                 OutputId::Hdmi => {
                     let sink = &mut outputs.hdmi;
                     field(ui, "Дисплей", |ui| {

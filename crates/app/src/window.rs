@@ -107,8 +107,11 @@ impl Host for WindowHost {
                 frame.gpu = Some(views);
             }
         }
-        if std::mem::take(&mut self.retry) {
-            frame.notice = Some("Очередь занята. Повторите действие.".into());
+        // A queue-full event means the optimistic UI state is no longer
+        // authoritative. Request a snapshot in FIFO order after pending
+        // commands, retrying only the snapshot (never an operator action).
+        if self.retry && self.port.send(Request::Restore).is_ok() {
+            self.retry = false;
         }
         frame.close |= self.port.quit.load(Ordering::Acquire);
         #[cfg(feature = "lab")]

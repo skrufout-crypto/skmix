@@ -1,6 +1,6 @@
 use egui::{vec2, Context, Event, FullOutput, Key, Modifiers, Pos2, RawInput, Rect, Shape};
 use skmix_config::{AppConfig, InputSourceConfig};
-use skmix_core::{ChannelId, ControlCommand, OutputId};
+use skmix_core::{AudioBusId, ChannelId, ControlCommand, OutputId, OutputStatus};
 
 use super::{devices, Console, Frame, Tab};
 use crate::{Action, Devices};
@@ -165,4 +165,40 @@ fn modal_apply_validates_and_only_submits_the_selected_channel() {
     let mut updated = expected;
     updated.inputs[1] = input;
     assert_eq!(operator.config, updated);
+}
+
+#[test]
+fn reserved_sdi_keeps_hot_routing_and_a_protected_stop_after_driver_failure() {
+    let id = OutputId::Sdi;
+    let mut cfg = AppConfig::default();
+    cfg.outputs.sdi.enabled = true;
+    let mut operator = Console::new(cfg);
+    let mut view = Frame::new(&operator.config);
+    let failed = OutputStatus::Error("unavailable".into());
+    view.snapshot.outputs[id.index()].0 = failed.clone();
+    operator.settings(true);
+    let editor = operator.settings.as_ref().unwrap();
+    assert!(editor.sdi_locked(&view));
+    operator.settings(false);
+    operator.actions.clear();
+    operator.control(ControlCommand::SetOutputAudioBus(id, AudioBusId::BusB));
+    assert_eq!(operator.config.outputs.audio_bus(id), AudioBusId::BusB);
+    assert_eq!(
+        operator.config.outputs.sdi.target,
+        operator.started.sdi.target
+    );
+    operator.actions.clear();
+    operator.output(id, &failed);
+    assert!(operator.actions.is_empty());
+    operator.output(id, &failed);
+    assert!(matches!(
+        operator.actions.as_slice(),
+        [Action::Control(ControlCommand::StopOutput(OutputId::Sdi))]
+    ));
+    assert!(!operator.config.outputs.sdi.enabled);
+    operator.settings(true);
+    let editor = operator.settings.as_ref().unwrap();
+    assert!(!editor.sdi_locked(&view));
+    view.snapshot.outputs[id.index()].0 = OutputStatus::Running;
+    assert!(editor.sdi_locked(&view));
 }

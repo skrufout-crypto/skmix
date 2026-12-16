@@ -367,8 +367,15 @@ impl MixerEngine {
             + u64::from(
                 matches!(status, InputStatus::Reconnecting { .. }) && status != self.inputs[i].0,
             );
+        // A stalled producer can still advertise Active. Report the same loss
+        // that is already driving the slate and the per-source audio ramp.
+        let visible_status = if may_display && expired {
+            InputStatus::SignalLost
+        } else {
+            status
+        };
         self.inputs[i] = (
-            status,
+            visible_status,
             InputMetrics {
                 fps: lane.fps,
                 video: slot,

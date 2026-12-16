@@ -20,6 +20,10 @@ fn session() -> AppConfig {
 
 fn run(dir: &Path, cfg: &AppConfig, seconds: u64) {
     save_atomic(&dir.join("session.toml"), cfg).unwrap();
+    start_existing(dir, cfg, seconds);
+}
+
+fn start_existing(dir: &Path, cfg: &AppConfig, seconds: u64) {
     let result = Command::new(env!("CARGO_BIN_EXE_skmix"))
         .current_dir(dir)
         .env_remove("RUST_LOG")
@@ -114,4 +118,47 @@ fn headless_finalizes_h264_and_aac_before_exit() {
             .unwrap()
             > 0.
     );
+}
+
+#[test]
+fn closing_flushes_the_latest_bus_matrix_and_all_output_routes_before_relaunch() {
+    use app::{AppController, Launch, Request};
+    use skmix_config::{AudioBusId, ChannelMatrix2x2, OutputId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.toml");
+    let original = session();
+    save_atomic(&path, &original).unwrap();
+    let mut next = original.clone();
+    next.audio.inputs[0].channel_matrix = ChannelMatrix2x2::MONO_L;
+    next.audio.inputs[0].send_a = true;
+    next.audio.inputs[4].send_b = true;
+    next.audio.buses[1].gain_db = -4.5;
+    next.audio.buses[2].target_lufs = -14.;
+    for id in OutputId::ALL {
+        let bus = if id.index() % 2 == 0 {
+            AudioBusId::BusA
+        } else {
+            AudioBusId::BusB
+        };
+        next.outputs.set_audio_bus(id, bus);
+    }
+    let control = AppController::start(
+        original.clone(),
+        Launch {
+            backend: mixer::BackendChoice::Cpu,
+            session: Some(path.clone()),
+            ..Launch::default()
+        },
+    )
+    .unwrap();
+    control
+        .send(Request::Apply(Box::new(next.clone())))
+        .unwrap();
+    control.request_stop();
+    assert_eq!(control.wait().unwrap().in_use, 0);
+    assert_eq!(skmix_config::load(&path).unwrap(), next);
+    let backup = fs::read_to_string(path.with_extension("toml.bak")).unwrap();
+    assert_eq!(toml::from_str::<AppConfig>(&backup).unwrap(), original);
+    start_existing(dir.path(), &next, 1);
 }

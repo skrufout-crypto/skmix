@@ -5,10 +5,11 @@ mod quality;
 
 use ::outputs::hdmi_out::HdmiMonitor;
 use egui::{vec2, Align, ComboBox, Layout, Modal, RichText, Ui};
-use skmix_config::{AppConfig, InputChannelConfig, SecretString};
+use skmix_config::{AppConfig, InputChannelConfig, OutputsConfig, SecretString};
 use skmix_core::{ChannelId, OutputId};
 
 use super::{
+    profiles,
     widgets::{ALERT, AMBER, BLUE, DIM, INK, OK},
     Console,
 };
@@ -37,6 +38,8 @@ enum Choice {
     Input(ChannelId, InputChannelConfig),
     Save,
 }
+
+const SDI_LOCK: &str = "Сначала остановите выход SDI. Аудиошину можно менять во время работы.";
 
 impl Settings {
     pub fn new(draft: AppConfig) -> Self {
@@ -127,7 +130,13 @@ impl Settings {
         });
     }
 
-    fn buttons(&mut self, ui: &mut Ui, current: &AppConfig, choice: &mut Option<Choice>) {
+    fn buttons(
+        &mut self,
+        ui: &mut Ui,
+        current: &AppConfig,
+        frame: &Frame,
+        choice: &mut Option<Choice>,
+    ) {
         ui.separator();
         let inputs_tab = self.tab == Tab::Inputs;
         let mut candidate = if inputs_tab {
@@ -141,7 +150,19 @@ impl Settings {
         } else {
             candidate.inputs.clone_from(&current.inputs);
         }
-        let errors = diagnostics(&candidate);
+        let mut errors = diagnostics(&candidate);
+        // A pending Start may have succeeded while the modal was open.
+        // Validate the target even when saving from the Quality tab.
+        if self.sdi_locked(frame) && candidate.outputs.sdi.target != current.outputs.sdi.target {
+            errors.push(SDI_LOCK.to_owned());
+            if ui.button("Вернуть рабочие параметры SDI").clicked() {
+                self.draft
+                    .outputs
+                    .sdi
+                    .target
+                    .clone_from(&current.outputs.sdi.target);
+            }
+        }
         for diagnostic in &errors {
             ui.colored_label(ALERT, diagnostic);
         }
@@ -198,7 +219,13 @@ impl Settings {
         current: &AppConfig,
         frame: &Frame,
         monitors: &[HdmiMonitor],
+        started: &OutputsConfig,
     ) -> Option<Choice> {
+        // The controller can restore a rejected command or close HDMI
+        // while the editor is open. An old draft must not re-enable it.
+        for id in OutputId::ALL {
+            profiles::set_enabled(&mut self.draft.outputs, id, current.outputs.enabled(id));
+        }
         let mut choice = None;
         let result = Modal::new("settings".into())
             .frame(egui::Frame::popup(&ctx.style()).inner_margin(22))
@@ -216,17 +243,17 @@ impl Settings {
                         ui.push_id(self.tab as u8, |ui| match self.tab {
                             Tab::Inputs => self.inputs(ui, frame),
                             Tab::Quality => quality::editor(ui, &mut self.draft, &frame.devices),
-                            Tab::Outputs => self.outputs(ui, frame, monitors),
+                            Tab::Outputs => self.outputs(ui, frame, monitors, started),
                         });
                     });
-                if self.tab != Tab::Inputs && frame.snapshot.outputs.iter().any(|(s, _)| running(s))
+                if self.tab != Tab::Inputs && frame.snapshot.outputs[..4].iter().any(|(s, _)| running(s))
                 {
                     ui.colored_label(
                         AMBER,
-                        "Качество кодирования применится при следующем старте выхода.",
+                        "Для смены общего профиля остановите все выходы этого кодировщика и запустите их снова.",
                     );
                 }
-                self.buttons(ui, current, &mut choice);
+                self.buttons(ui, current, frame, &mut choice);
             });
         if result.should_close() {
             Some(Choice::Dismiss)
@@ -254,7 +281,7 @@ impl Console {
         let Some(mut settings) = self.settings.take() else {
             return;
         };
-        let choice = settings.draw(ctx, &self.config, frame, &self.monitors);
+        let choice = settings.draw(ctx, &self.config, frame, &self.monitors, &self.started);
         match choice {
             Some(Choice::Dismiss) => return,
             Some(Choice::Refresh) => self.actions.push(Action::Refresh),
