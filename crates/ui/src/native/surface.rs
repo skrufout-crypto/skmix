@@ -250,10 +250,10 @@ impl Surface {
         let ctx = state.egui_ctx().clone();
         scale(&ctx, size, window.scale_factor());
         let mut raw = state.take_egui_input(window);
-        if size != physical {
-            let points = egui::vec2(size.width as f32, size.height as f32) / ctx.pixels_per_point();
-            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points));
-        }
+        // Layout follows the physical client rect, even when the swapchain
+        // is still the old size. Avoid rebuilding the font atlas on every move.
+        let logical = dimensions(physical) / fit(physical);
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical));
         let full = ctx.run(raw, |ctx| console.draw(ctx, frame));
         state.handle_platform_output(window, full.platform_output);
         for (id, delta) in &full.textures_delta.set {
@@ -264,7 +264,13 @@ impl Surface {
             size_in_pixels: [size.width, size.height],
             pixels_per_point: full.pixels_per_point,
         };
-        let paint = ctx.tessellate(full.shapes, full.pixels_per_point);
+        let mut paint = ctx.tessellate(full.shapes, full.pixels_per_point);
+        if size != physical {
+            fit_canvas(
+                &mut paint,
+                dimensions(size) / full.pixels_per_point / logical,
+            );
+        }
         let attachment = target
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -305,15 +311,42 @@ impl Surface {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
+fn dimensions(size: PhysicalSize<u32>) -> egui::Vec2 {
+    egui::vec2(size.width as f32, size.height as f32)
+}
+
+fn fit(size: PhysicalSize<u32>) -> f32 {
+    let px = dimensions(size);
+    (px.x / 1700.).min(px.y / 925.).clamp(0.45, 3.0)
+}
+
 /// Fit all controls at once, independent of OS scaling on each monitor.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation)]
 pub(super) fn scale(ctx: &Context, size: PhysicalSize<u32>, native_scale: f64) {
-    let pixels = (size.width as f32 / 1700.)
-        .min(size.height as f32 / 925.)
-        .clamp(0.45, 3.0);
-    let zoom = pixels / native_scale as f32;
-    if (ctx.zoom_factor() - zoom).abs() > 0.001 {
-        ctx.set_zoom_factor(zoom);
+    let zoom = fit(size) / native_scale as f32;
+    // The usual deferred zoom replaces the next input rect with the previous
+    // window bounds for one pass. We own both the scale and the input rect,
+    // so apply them together before egui-winit samples pointer coordinates.
+    ctx.options_mut(|options| options.zoom_factor = zoom);
+}
+
+// Compensate for DXGI stretch in the egui geometry only. Video remains in
+// VRAM. Mesh, scissor and native video callback must use the same transform.
+fn fit_canvas(paint: &mut [egui::ClippedPrimitive], factor: egui::Vec2) {
+    use egui::epaint::Primitive;
+    let pos = |p: egui::Pos2| (p.to_vec2() * factor).to_pos2();
+    let rect = |r: egui::Rect| egui::Rect::from_min_max(pos(r.min), pos(r.max));
+    for part in paint {
+        part.clip_rect = rect(part.clip_rect);
+        match &mut part.primitive {
+            Primitive::Mesh(mesh) => {
+                for vertex in &mut mesh.vertices {
+                    vertex.pos = pos(vertex.pos);
+                }
+            }
+            Primitive::Callback(callback) => callback.rect = rect(callback.rect),
+        }
     }
 }
 
@@ -332,6 +365,46 @@ fn canvas(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resize_preserves_viewport_and_clip_on_release() {
+        use egui::epaint::{PaintCallback, Primitive};
+        let configured = PhysicalSize::new(1680, 940);
+        for physical in [PhysicalSize::new(1024, 800), PhysicalSize::new(1600, 600)] {
+            let ctx = Context::default();
+            scale(&ctx, configured, 1.);
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+            let logical = dimensions(physical) / fit(physical);
+            let area = egui::Rect::from_min_size(egui::pos2(16., 40.), egui::vec2(640., 360.));
+            let mut paint = [egui::ClippedPrimitive {
+                clip_rect: area,
+                primitive: Primitive::Callback(PaintCallback {
+                    rect: area,
+                    callback: Arc::new(()),
+                }),
+            }];
+            fit_canvas(
+                &mut paint,
+                dimensions(configured) / fit(configured) / logical,
+            );
+            let Primitive::Callback(video) = &paint[0].primitive else {
+                unreachable!()
+            };
+            assert_eq!(video.rect, paint[0].clip_rect);
+            let pixels =
+                video.rect.size() * fit(configured) * dimensions(physical) / dimensions(configured);
+            assert!((pixels - area.size() * fit(physical)).length() < 0.01);
+            scale(&ctx, physical, 1.);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical)),
+                ..Default::default()
+            };
+            // egui rounds its UI coordinates to a subpixel grid.
+            let _ = ctx.run(input, |ui| {
+                assert!((ui.screen_rect().size() - logical).length() < 0.05);
+            });
+        }
+    }
+
     #[test]
     fn drag_keeps_presenting_until_settled_or_invalidated() {
         let old = PhysicalSize::new(1680, 940);
