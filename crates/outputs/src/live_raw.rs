@@ -1,12 +1,13 @@
 //! Non-blocking, timestamp-aligned fan-out to SDI and NDI. Write locks
 //! cover only swapping one handle. Driver open, stop and join are outside.
+use super::bus::{Ramp, Routes};
 use mixer::UyvyDemand;
 use parking_lot::{RwLock, RwLockReadGuard};
-use skmix_core::{AudioFrame, MediaError, VideoFrame};
+use skmix_core::{AudioFrame, MediaError, OutputId, OutputStatus, VideoFrame};
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc,
     },
 };
@@ -14,6 +15,7 @@ use std::{
 pub(super) struct Port<T> {
     worker: RwLock<Option<T>>,
     unmatched: AtomicU64,
+    failed: AtomicBool,
 }
 
 impl<T> Default for Port<T> {
@@ -21,6 +23,7 @@ impl<T> Default for Port<T> {
         Self {
             worker: RwLock::new(None),
             unmatched: AtomicU64::default(),
+            failed: AtomicBool::default(),
         }
     }
 }
@@ -32,7 +35,18 @@ impl<T> Port<T> {
     pub(super) fn reset(&self, worker: T) {
         let mut slot = self.worker.write();
         self.unmatched.store(0, Relaxed);
+        self.failed.store(false, Relaxed);
         *slot = Some(worker);
+    }
+    pub(super) fn failure(&self) {
+        self.failed.store(true, Relaxed);
+    }
+    pub(super) fn status(&self, running: impl FnOnce(&T) -> bool, message: &str) -> OutputStatus {
+        match self.read().as_ref() {
+            Some(out) if running(out) => OutputStatus::Running,
+            None if !self.failed.load(Relaxed) => OutputStatus::Stopped,
+            _ => OutputStatus::Error(message.into()),
+        }
     }
     pub(super) fn take(&self) -> Option<T> {
         self.worker.write().take()
@@ -78,12 +92,16 @@ impl std::ops::Deref for RawControl {
 }
 
 impl RawControl {
-    pub(super) fn new() -> (Self, RawSink) {
+    pub(super) fn new(routes: &Routes) -> (Self, RawSink) {
         let ports = Arc::new(Ports::default());
         let sink = RawSink {
             ports: ports.clone(),
             video: VecDeque::with_capacity(8),
             audio: VecDeque::with_capacity(8),
+            #[cfg(feature = "ndi")]
+            ndi: Ramp::new(OutputId::Ndi, routes),
+            #[cfg(any(feature = "aja-ntv2", feature = "decklink"))]
+            sdi: Ramp::new(OutputId::Sdi, routes),
         };
         (Self(ports), sink)
     }
@@ -94,19 +112,11 @@ impl RawControl {
         snapshot: &mut skmix_core::TelemetrySnapshot,
         s: crate::sdi_out::SdiStats,
     ) {
-        use skmix_core::{OutputId, OutputMetrics, OutputStatus};
+        use skmix_core::OutputMetrics;
         snapshot.sdi_drift_corrections = s.sdi_drift_corrections;
         let status = self
             .sdi
-            .read()
-            .as_ref()
-            .map_or(OutputStatus::Stopped, |out| {
-                if out.is_running() {
-                    OutputStatus::Running
-                } else {
-                    OutputStatus::Error("SDI worker stopped".into())
-                }
-            });
+            .status(crate::sdi_out::SdiOutput::is_running, "SDI worker failed");
         snapshot.outputs[OutputId::Sdi.index()] = (
             status,
             OutputMetrics {
@@ -122,7 +132,11 @@ impl RawControl {
 pub(super) struct RawSink {
     ports: Arc<Ports>,
     video: VecDeque<VideoFrame>,
-    audio: VecDeque<AudioFrame>,
+    audio: VecDeque<[AudioFrame; 3]>,
+    #[cfg(feature = "ndi")]
+    ndi: Ramp,
+    #[cfg(any(feature = "aja-ntv2", feature = "decklink"))]
+    sdi: Ramp,
 }
 
 impl RawSink {
@@ -147,7 +161,7 @@ impl RawSink {
             self.pair();
         }
     }
-    pub(super) fn audio(&mut self, frame: AudioFrame) {
+    pub(super) fn audio(&mut self, frame: [AudioFrame; 3]) {
         if self.active() {
             self.audio.push_back(frame);
             self.pair();
@@ -158,6 +172,10 @@ impl RawSink {
     fn clear(&mut self) {
         self.video.clear();
         self.audio.clear();
+        #[cfg(feature = "ndi")]
+        self.ndi.reset();
+        #[cfg(any(feature = "aja-ntv2", feature = "decklink"))]
+        self.sdi.reset();
     }
     fn miss(&self) {
         #[cfg(feature = "ndi")]
@@ -167,12 +185,16 @@ impl RawSink {
     }
     fn pair(&mut self) {
         while let (Some(video), Some(audio)) = (self.video.front(), self.audio.front()) {
-            match video.pts.0.cmp(&audio.pts.0) {
+            match video.pts.0.cmp(&audio[0].pts.0) {
                 std::cmp::Ordering::Equal => {
                     #[cfg(feature = "ndi")]
-                    self.ports.ndi.deliver(|out| out.try_submit(video, audio));
+                    self.ports
+                        .ndi
+                        .deliver(|out| out.try_submit(video, &self.ndi.select(audio)?));
                     #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
-                    self.ports.sdi.deliver(|out| out.try_submit(video, audio));
+                    self.ports
+                        .sdi
+                        .deliver(|out| out.try_submit(video, &self.sdi.select(audio)?));
                     self.video.pop_front();
                     self.audio.pop_front();
                     continue;

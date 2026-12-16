@@ -8,6 +8,7 @@ pub mod media;
 pub mod pipeline;
 pub mod pool;
 pub mod reconnect;
+pub mod routing;
 pub mod telemetry;
 pub mod traits;
 
@@ -17,5 +18,6 @@ pub use media::*;
 pub use pipeline::*;
 pub use pool::*;
 pub use reconnect::ReconnectBackoff;
+pub use routing::*;
 pub use telemetry::*;
 pub use traits::*;

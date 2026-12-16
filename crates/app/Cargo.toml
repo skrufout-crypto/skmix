@@ -4,12 +4,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+default-run = "skmix"
+
+[[bin]]
+name = "skmix"
+path = "src/main.rs"
 
 [lints]
 workspace = true
 
 [features]
 default = []
+gpu = ["mixer/gpu"]
+gui = ["gpu", "dep:ui", "ui/gui", "hdmi", "mixer/cpal", "dep:cpal", "ffmpeg"]
+lab = ["gui"]
 ndi = ["inputs/ndi", "outputs/ndi"]
 hdmi = ["outputs/hdmi"]
 srt = ["inputs/srt", "outputs/srt"]
@@ -17,9 +25,17 @@ decklink = ["inputs/decklink", "outputs/decklink"]
 aja-ntv2 = ["inputs/aja-ntv2", "outputs/aja-ntv2"]
 capture = ["inputs/capture"]
 ffmpeg = ["inputs/ffmpeg", "encode/ffmpeg", "outputs/ffmpeg"]
-gpl-codecs = ["encode/gpl-codecs"]
+gpl-codecs = ["ffmpeg", "encode/gpl-codecs"]
 
 [dependencies]
+skmix_core.workspace = true
+mixer = { path = "../mixer", default-features = false }
+ui = { path = "../ui", optional = true }
+cpal = { version = "0.15", optional = true }
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+ctrlc = { version = "=3.4.5", features = ["termination"] }
+serde_json.workspace = true
 skmix_config.workspace = true
 inputs.workspace = true
 encode.workspace = true

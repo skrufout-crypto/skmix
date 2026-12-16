@@ -161,7 +161,7 @@ impl Media {
     fn new() -> Self {
         Self {
             program: ProgramPools::new(12),
-            audio: FramePool::new("program-audio", 24, 1920 * 8),
+            audio: FramePool::new("program-audio", 96, 1920 * 8),
             sources: std::array::from_fn(|_| InputPools {
                 video: FramePool::new("input", 6, 1920 * 1080 * 4),
                 audio: FramePool::new("source-audio", 32, 16384 * 8),

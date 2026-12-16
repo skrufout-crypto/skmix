@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+pub use runtime::NdiLifecycle;
 pub(crate) use runtime::Runtime;
 use runtime::{Audio, Handle, Performance, Settings, Source, Video};
 use skmix_core::{

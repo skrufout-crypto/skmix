@@ -227,6 +227,23 @@ fn canonical_path(path: &Path) -> PathBuf {
 #[derive(Clone)]
 pub(crate) struct Runtime(Option<Arc<Api>>);
 
+/// Keep the initialized process runtime alive across finder, capture and
+/// sender restarts. The three roles must load the same native library.
+pub struct NdiLifecycle(Runtime);
+
+impl NdiLifecycle {
+    /// # Errors
+    /// The installed NDI runtime is missing or incompatible.
+    pub fn load() -> Result<Self, MediaError> {
+        Runtime::load(None).map(Self)
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0.api().loaded_from
+    }
+}
+
 impl Runtime {
     pub(crate) fn load(path: Option<&Path>) -> Result<Self, MediaError> {
         let mut current = SESSION.lock().unwrap_or_else(PoisonError::into_inner);

@@ -166,6 +166,11 @@ pub struct TelemetrySnapshot {
     pub inputs: [(InputStatus, InputMetrics); 4],
     pub outputs: [(OutputStatus, OutputMetrics); 7],
     pub audio: AudioLevels,
+    pub audio_inputs: [crate::AudioInputMetrics; 5],
+    pub audio_buses: [crate::AudioBusMetrics; 3],
+    pub active_video_encoders: u8,
+    pub active_aac_encoders: u8,
+    pub audio_process_ns: u64,
     pub pools: PoolMetrics,
 }
 
@@ -185,6 +190,11 @@ impl TelemetrySnapshot {
             inputs: ChannelId::ALL.map(|_| (InputStatus::Idle, InputMetrics::default())),
             outputs: OutputId::ALL.map(|_| (OutputStatus::Stopped, OutputMetrics::default())),
             audio: AudioLevels::default(),
+            audio_inputs: [crate::AudioInputMetrics::default(); 5],
+            audio_buses: [crate::AudioBusMetrics::default(); 3],
+            active_video_encoders: 0,
+            active_aac_encoders: 0,
+            audio_process_ns: 0,
             pools: PoolMetrics::default(),
         }
     }

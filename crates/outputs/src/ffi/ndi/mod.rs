@@ -3,11 +3,10 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    env,
     ffi::{c_char, c_void, CString},
-    path::{Path, PathBuf},
+    path::Path,
     ptr,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::Arc,
 };
 
 use libloading::Library;
@@ -53,44 +52,11 @@ struct Audio {
 
 struct Api {
     _library: Library,
-    destroy: unsafe extern "C" fn(),
     create: unsafe extern "C" fn(*const Settings) -> Handle,
     close: unsafe extern "C" fn(Handle),
     video: unsafe extern "C" fn(Handle, *const Video),
     audio: unsafe extern "C" fn(Handle, *const Audio),
     connections: unsafe extern "C" fn(Handle, u32) -> i32,
-}
-
-fn candidates() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    #[cfg(windows)]
-    {
-        const DLL: &str = "Processing.NDI.Lib.x64.dll";
-        if let Some(dir) = env::var_os("NDI_RUNTIME_DIR_V6") {
-            paths.push(PathBuf::from(dir).join(DLL));
-        }
-        if let Some(dir) = env::var_os("NDI_SDK_DIR") {
-            paths.push(PathBuf::from(dir).join("Bin/x64").join(DLL));
-        }
-        let base = PathBuf::from(
-            env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()),
-        );
-        for dir in ["NDI/NDI 6 Runtime", "NDI/NDI 6 Tools/Runtime"] {
-            paths.push(base.join(dir).join(DLL));
-        }
-        paths.retain(|path| path.is_absolute() && path.is_file());
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(dir) = env::var_os("NDI_RUNTIME_DIR_V6")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-        {
-            paths.push(dir.join("libndi.so.6"));
-        }
-        paths.push(PathBuf::from("libndi.so.6"));
-    }
-    paths
 }
 
 impl Api {
@@ -99,14 +65,10 @@ impl Api {
         // Linux system soname. No path is taken from media or network input.
         let library = unsafe { Library::new(path) }.ok()?;
         // SAFETY: These function signatures and repr(C) descriptors match
-        // the NDI 6 x64 C API. Resolve every symbol before initialization.
+        // the NDI 6 x64 C API. Resolve against the initialized module.
         // Owning the library keeps all pointers valid through destruction.
         unsafe {
-            let initialize = *library
-                .get::<unsafe extern "C" fn() -> bool>(b"NDIlib_initialize\0")
-                .ok()?;
             let api = Self {
-                destroy: *library.get(b"NDIlib_destroy\0").ok()?,
                 create: *library.get(b"NDIlib_send_create\0").ok()?,
                 close: *library.get(b"NDIlib_send_destroy\0").ok()?,
                 video: *library.get(b"NDIlib_send_send_video_v2\0").ok()?,
@@ -114,48 +76,32 @@ impl Api {
                 connections: *library.get(b"NDIlib_send_get_no_connections\0").ok()?,
                 _library: library,
             };
-            initialize().then_some(api)
+            Some(api)
         }
     }
 }
 
-// Serialize acquisition and the last release. Receiver and sender runtimes
-// each pair one SDK initialize with one destroy.
-static ACTIVE: Mutex<Weak<Api>> = Mutex::new(Weak::new());
-
+// The same library instance stays initialized across receive, discovery
+// and send. Release the secondary symbol table before the lifecycle guard.
 #[derive(Clone)]
-pub(crate) struct Runtime(Option<Arc<Api>>);
+pub(crate) struct Runtime {
+    api: Arc<Api>,
+    _lifecycle: Arc<skmix_inputs::ndi::NdiLifecycle>,
+}
 
 impl Runtime {
     pub(crate) fn load() -> Result<Self, MediaError> {
-        let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(api) = active.upgrade() {
-            return Ok(Self(Some(api)));
-        }
-        let api = candidates()
-            .iter()
-            .find_map(|path| Api::open(path))
-            .ok_or_else(|| MediaError::Network("NDI 6 Runtime missing or incompatible".into()))?;
-        let api = Arc::new(api);
-        *active = Arc::downgrade(&api);
-        Ok(Self(Some(api)))
+        let lifecycle = skmix_inputs::ndi::NdiLifecycle::load()?;
+        let api = Api::open(lifecycle.path())
+            .ok_or_else(|| MediaError::Network("NDI sender API unavailable".into()))?;
+        Ok(Self {
+            api: Arc::new(api),
+            _lifecycle: Arc::new(lifecycle),
+        })
     }
 
     fn api(&self) -> &Api {
-        self.0.as_deref().expect("live NDI session")
-    }
-}
-
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        let _lock = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(api) = self.0.take() {
-            if Arc::strong_count(&api) == 1 {
-                // SAFETY: Final initialized owner. No native sender remains
-                // and this thread still holds the library and session lock.
-                unsafe { (api.destroy)() };
-            }
-        }
+        &self.api
     }
 }
 
@@ -348,7 +294,9 @@ mod tests {
 
     #[test]
     fn missing_runtime_does_not_panic() {
-        let missing = env::temp_dir().join("skmix-no-ndi-here").join("missing");
+        let missing = std::env::temp_dir()
+            .join("skmix-no-ndi-here")
+            .join("missing");
         assert!(Api::open(&missing).is_none());
     }
 

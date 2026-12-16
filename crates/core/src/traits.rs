@@ -16,6 +16,7 @@ use crate::{
     media::{AudioFrame, ChannelId, EncodedPacket, VideoFrame},
     pipeline::LatestFrameSlot,
     telemetry::{InputStatus, OutputId},
+    AudioBusId, AudioInputId, ChannelMatrix2x2,
 };
 
 #[derive(Debug, Clone)]
@@ -31,6 +32,15 @@ pub enum ControlCommand {
     SetAudioSource(AudioSourceSelect),
     SetAudioGainDb(f32),
     SetAudioMute(bool),
+    SetInputChannelMatrix(AudioInputId, ChannelMatrix2x2),
+    SetInputBusSend(AudioInputId, AudioBusId, bool),
+    SetInputGainDb(AudioInputId, f32),
+    SetInputMute(AudioInputId, bool),
+    SetInputAfv(AudioInputId, bool),
+    SetBusGainDb(AudioBusId, f32),
+    SetBusMute(AudioBusId, bool),
+    ResetBusIntegratedLufs(AudioBusId),
+    SetOutputAudioBus(OutputId, AudioBusId),
     StartOutput(OutputId),
     StopOutput(OutputId),
     RequestEncoderKeyframe,

@@ -153,6 +153,13 @@ impl AudioEncoder {
         Ok(())
     }
 
+    // The first sample of a dynamically subscribed track may fall inside
+    // an AAC frame. Seed its partial block at the common grid boundary.
+    pub(crate) fn align_grid(&mut self, origin: i64, first: i64) {
+        let phase = (i128::from(first) - i128::from(origin)).rem_euclid(i128::from(DURATION));
+        self.origin = Some(first.saturating_sub(i64::try_from(phase).unwrap_or_default()));
+    }
+
     /// Round each absolute 90 kHz timestamp to the nearest 48 kHz sample
     /// relative to one fixed origin. Rounding block durations independently
     /// would accumulate drift for input sizes not divisible by eight.

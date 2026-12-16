@@ -1,11 +1,11 @@
 //! Independent codec owners. Only a short sender swap is shared with the
 //! mixer. Device probing, initialisation, flushing and joins are off that path.
-use crate::{AudioEncoder, CodecConfig, PacketQueue, VideoEncoder};
+use crate::{CodecConfig, PacketQueue, VideoEncoder};
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use parking_lot::{Mutex, RwLock};
 use skmix_config::{EncodeConfig, RecordingMode, VideoBackend, VideoEncodeProfile};
 use skmix_core::{
-    AudioFrame, EncodedPacket, FrameRate, MediaError, OutputId, StreamKind, VideoFrame,
+    AudioBusId, AudioFrame, EncodedPacket, FrameRate, MediaError, OutputId, StreamKind, VideoFrame,
 };
 use std::{
     sync::{
@@ -15,6 +15,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+mod aac;
 mod meter;
 #[cfg(test)]
 mod tests;
@@ -22,7 +23,12 @@ use meter::Meter;
 
 const MAX_PENDING: usize = 16;
 const DRAIN_LIMIT: Duration = Duration::from_millis(300);
-type Routes = [Option<PacketQueue>; 4];
+type Routes = [Option<Destination>; 4];
+
+struct Destination {
+    token: u64,
+    queue: PacketQueue,
+}
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct EncoderStats {
@@ -49,13 +55,15 @@ pub struct EncoderStats {
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct EncodeStats {
+    pub active_video_encoders: u8,
+    pub active_aac_encoders: u8,
     pub stream: EncoderStats,
     pub record: EncoderStats,
 }
 
 enum Work {
     Video(VideoFrame, Instant, bool),
-    Audio(AudioFrame),
+    Audio(aac::Unit),
 }
 
 /// When the shared recorder leaves, a reference picture may already be on
@@ -96,6 +104,7 @@ struct Lane {
     key: AtomicBool,
     lost_v: AtomicU64,
     lost_a: AtomicU64,
+    clips: AtomicU64,
 }
 impl Lane {
     fn send(&self, build: impl FnOnce() -> Work, dropped: &AtomicU64) -> Result<(), MediaError> {
@@ -115,16 +124,18 @@ impl Lane {
         })
     }
 
-    fn emit(&self, packet: EncodedPacket) {
-        let packet = Arc::new(packet);
+    fn emit(&self, packet: &Arc<EncodedPacket>, recipients: Option<[u64; 4]>) {
         for (index, route) in self.outputs.read().iter().enumerate() {
-            let Some(queue) = route else { continue };
-            if index == OutputId::Recorder.index() && !self.boundary.lock().accept(&packet) {
+            let Some(dest) = route else { continue };
+            if recipients.is_some_and(|tokens| tokens[index] != dest.token) {
+                continue;
+            }
+            if index == OutputId::Recorder.index() && !self.boundary.lock().accept(packet) {
                 continue;
             }
             // The individual queue records overflow. Never retry a failed
             // write here: a slow receiver must not inhibit another receiver.
-            let _ = queue.try_push(packet.clone());
+            let _ = dest.queue.try_push(packet.clone());
         }
     }
 
@@ -132,6 +143,7 @@ impl Lane {
         let mut stats = *self.meter.lock();
         stats.active &= self.tx.read().is_some();
         stats.dropped_video = self.lost_v.load(Ordering::Relaxed);
+        stats.clipped_samples = self.clips.load(Ordering::Relaxed);
         stats.dropped_audio = self.lost_a.load(Ordering::Relaxed);
         stats
     }
@@ -140,6 +152,7 @@ impl Lane {
 #[derive(Clone, Default)]
 pub struct EncodeHandle {
     lanes: [Arc<Lane>; 2],
+    audio: Arc<aac::Port>,
 }
 impl EncodeHandle {
     /// A GPU viewport needs a packed host frame only when an encoding lane
@@ -182,7 +195,19 @@ impl EncodeHandle {
     /// # Errors
     /// Returns per-ingest pressure or a worker failure without waiting.
     pub fn try_audio(&self, frame: &AudioFrame) -> Result<(), MediaError> {
-        self.submit(|l| l.send(|| Work::Audio(frame.clone()), &l.lost_a))
+        self.try_audio_buses(&std::array::from_fn(|_| frame.clone()))
+    }
+
+    /// Submit one aligned stereo block per bus in Master/A/B order.
+    /// # Errors
+    /// Rejects inconsistent timestamps, a full mailbox or a failed worker.
+    pub fn try_audio_buses(&self, mix: &[AudioFrame; 3]) -> Result<(), MediaError> {
+        if mix.iter().any(|f| {
+            f.pts != mix[0].pts || f.num_samples_per_channel != mix[0].num_samples_per_channel
+        }) {
+            return Err(MediaError::InvalidAudioFormat);
+        }
+        self.audio.submit(mix, &self.lanes)
     }
     /// # Errors
     /// A controller may issue this before the first consumer attaches.
@@ -208,6 +233,8 @@ impl Worker {
 }
 
 struct Controller {
+    token: u64,
+    audio: aac::Owner,
     workers: [Option<Worker>; 2],
     stopped: bool,
 }
@@ -237,6 +264,8 @@ impl EncodePipeline {
             handle: EncodeHandle::default(),
             control: Mutex::new(Controller {
                 workers: [None, None],
+                audio: aac::Owner::default(),
+                token: 0,
                 stopped: false,
             }),
         })
@@ -247,15 +276,39 @@ impl EncodePipeline {
     }
     #[must_use]
     pub fn stats(&self) -> EncodeStats {
+        let [stream, record] = self.handle.lanes.each_ref().map(|lane| lane.stats());
         EncodeStats {
-            stream: self.handle.lanes[0].stats(),
-            record: self.handle.lanes[1].stats(),
+            active_video_encoders: u8::from(stream.active) + u8::from(record.active),
+            active_aac_encoders: self.handle.audio.count(),
+            stream,
+            record,
         }
+    }
+
+    /// Stage new profiles for the next codec startup. Existing lanes and
+    /// active recording subscriptions retain their original identities.
+    /// # Errors
+    /// Rejects an invalid AAC bitrate.
+    pub fn configure(&mut self, cfg: &EncodeConfig, audio_kbps: u32) -> Result<(), MediaError> {
+        if !(128..=320).contains(&audio_kbps) {
+            return Err(MediaError::InvalidConfig(
+                "AAC bitrate outside 128..320 kbps".into(),
+            ));
+        }
+        self.cfg.clone_from(cfg);
+        self.audio_kbps = audio_kbps;
+        Ok(())
     }
 
     fn target(&self, id: OutputId) -> Result<(usize, &VideoEncodeProfile), MediaError> {
         match id {
             OutputId::Rtmp1 | OutputId::Rtmp2 | OutputId::Srt => Ok((0, &self.cfg.stream)),
+            OutputId::Recorder if self.handle.lanes[0].outputs.read()[id.index()].is_some() => {
+                Ok((0, &self.cfg.stream))
+            }
+            OutputId::Recorder if self.handle.lanes[1].outputs.read()[id.index()].is_some() => {
+                Ok((1, &self.cfg.stream))
+            }
             OutputId::Recorder => match &self.cfg.recording_mode {
                 RecordingMode::Independent(p) => Ok((1, p)),
                 RecordingMode::SameAsStream => Ok((0, &self.cfg.stream)),
@@ -273,9 +326,10 @@ impl EncodePipeline {
         };
         let ctrl = self.control.lock();
         let lane = &self.handle.lanes[index];
-        ctrl.workers[index]
-            .as_ref()
-            .is_some_and(|worker| worker.failed(lane))
+        (ctrl.audio.failed()
+            || ctrl.workers[index]
+                .as_ref()
+                .is_some_and(|worker| worker.failed(lane)))
             && lane.outputs.read()[id.index()].is_some()
     }
 
@@ -283,6 +337,18 @@ impl EncodePipeline {
     /// Unsupported destinations and failures opening a codec are local to
     /// the attempted attachment. No native contexts cross thread boundaries.
     pub fn attach(&self, id: OutputId, queue: PacketQueue) -> Result<CodecConfig, MediaError> {
+        self.attach_bus(id, queue, AudioBusId::Master)
+    }
+
+    /// Subscribe to a shared H.264 lane and the requested AAC bus.
+    /// # Errors
+    /// Returns codec, backpressure and configuration errors before publishing the route.
+    pub fn attach_bus(
+        &self,
+        id: OutputId,
+        queue: PacketQueue,
+        bus: AudioBusId,
+    ) -> Result<CodecConfig, MediaError> {
         let (index, profile) = self.target(id)?;
         let mut ctrl = self.control.lock();
         if ctrl.stopped {
@@ -306,10 +372,26 @@ impl EncodePipeline {
         if lane.outputs.read()[id.index()].is_some() {
             return Err(MediaError::InvalidConfig("output already attached".into()));
         }
+        ctrl.audio.start(&self.handle.audio, &self.handle.lanes)?;
+        ctrl.token = ctrl.token.wrapping_add(1).max(1);
+        let token = ctrl.token;
+        let audio = self.handle.audio.subscribe(
+            id,
+            aac::Route {
+                bus,
+                lane: index,
+                token,
+            },
+            self.audio_kbps,
+        )?;
+        let slot = &mut ctrl.workers[index];
         let (config, tx) = if let Some(worker) = slot {
             (worker.config.clone(), None)
         } else {
-            let (worker, tx) = spawn(lane, profile.clone(), self.fps, self.audio_kbps, index)?;
+            let (worker, tx) =
+                spawn(lane, profile.clone(), self.fps, audio, index).inspect_err(|_| {
+                    let _ = self.handle.audio.remove(id);
+                })?;
             let config = worker.config.clone();
             *slot = Some(worker);
             (config, Some(tx))
@@ -317,13 +399,39 @@ impl EncodePipeline {
         if id == OutputId::Recorder {
             *lane.boundary.lock() = RecordBoundary::default();
         }
-        lane.outputs.write()[id.index()] = Some(queue);
+        lane.outputs.write()[id.index()] = Some(Destination { token, queue });
         lane.key.store(true, Ordering::Release);
         // Publish the worker only after its first destination is installed.
         if tx.is_some() {
             *lane.tx.write() = tx;
         }
         Ok(config)
+    }
+
+    /// Switch at the next complete AAC access unit, preserving video and transport state.
+    /// # Errors
+    /// Rejects raw destinations, detached or failed workers and codec failures.
+    pub fn set_audio_bus(&self, id: OutputId, bus: AudioBusId) -> Result<(), MediaError> {
+        let (index, _) = self.target(id)?;
+        let ctrl = self.control.lock();
+        let lane = &self.handle.lanes[index];
+        let token = lane.outputs.read()[id.index()]
+            .as_ref()
+            .ok_or(MediaError::Disconnected)?
+            .token;
+        if ctrl.workers[index].as_ref().is_none_or(|w| w.failed(lane)) {
+            return Err(MediaError::Disconnected);
+        }
+        self.handle.audio.subscribe(
+            id,
+            aac::Route {
+                bus,
+                lane: index,
+                token,
+            },
+            self.audio_kbps,
+        )?;
+        Ok(())
     }
 
     /// # Errors
@@ -334,11 +442,10 @@ impl EncodePipeline {
         let (index, _) = self.target(id)?;
         let mut ctrl = self.control.lock();
         let lane = &self.handle.lanes[index];
-        let mut routes = lane.outputs.write();
-        if routes[id.index()].is_none() {
+        if lane.outputs.read()[id.index()].is_none() {
             return Ok(());
         }
-        if routes.iter().flatten().count() > 1 {
+        if lane.outputs.read().iter().flatten().count() > 1 {
             if id == OutputId::Recorder
                 && !ctrl.workers[index].as_ref().is_some_and(|w| w.failed(lane))
             {
@@ -346,20 +453,19 @@ impl EncodePipeline {
                 tail.closing = true;
                 tail.done = tail.end.is_none();
                 drop(tail);
-                drop(routes);
                 // The caller is the control thread. Neither the mixer nor
                 // the stream worker waits here or needs the control mutex.
                 while !lane.boundary.lock().done && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(1));
                 }
-                routes = lane.outputs.write();
             }
-            routes[id.index()] = None;
-            return Ok(());
+            let result = self.handle.audio.remove(id);
+            lane.outputs.write()[id.index()] = None;
+            return result;
         }
-        drop(routes);
+        let audio = self.handle.audio.remove(id);
         lane.tx.write().take();
-        join(&mut ctrl.workers[index], lane, deadline)
+        audio.and(join(&mut ctrl.workers[index], lane, deadline))
     }
 
     /// # Errors
@@ -372,6 +478,12 @@ impl EncodePipeline {
     pub fn try_audio(&self, frame: &AudioFrame) -> Result<(), MediaError> {
         self.handle.try_audio(frame)
     }
+    /// # Errors
+    /// Returns PCM validation or backpressure failures.
+    pub fn try_audio_buses(&self, mix: &[AudioFrame; 3]) -> Result<(), MediaError> {
+        self.handle.try_audio_buses(mix)
+    }
+
     /// # Errors
     /// Propagates keyframe request failure.
     pub fn request_keyframe(&self) -> Result<(), MediaError> {
@@ -406,10 +518,10 @@ impl EncodePipeline {
         let deadline = Instant::now() + DRAIN_LIMIT;
         let mut ctrl = self.control.lock();
         ctrl.stopped = true;
+        let mut result = ctrl.audio.stop(&self.handle.audio, deadline);
         for lane in &self.handle.lanes {
             lane.tx.write().take();
         }
-        let mut result = Ok(());
         for (worker, lane) in ctrl.workers.iter_mut().zip(&self.handle.lanes) {
             result = result.and(join(worker, lane, deadline));
         }
@@ -448,29 +560,29 @@ fn spawn(
     lane: &Arc<Lane>,
     profile: VideoEncodeProfile,
     fps: FrameRate,
-    audio_kbps: u32,
+    audio: aac::Header,
     index: usize,
 ) -> Result<(Worker, Sender<Work>), MediaError> {
-    let (tx, rx) = bounded(MAX_PENDING);
+    // Each pending video tick can also produce a packet on three buses.
+    let (tx, rx) = bounded(MAX_PENDING * 4);
     let (startup, ready) = bounded(1);
     let shared = lane.clone();
     let join = thread::Builder::new()
         .name(["stream-encoder", "record-encoder"][index].into())
         .spawn(move || {
             let video = VideoEncoder::new(&profile, fps)?;
-            let audio = AudioEncoder::new(audio_kbps)?;
             let mut meter = Meter::new(profile.backend, &video, &audio, fps);
             *shared.meter.lock() = meter.stats;
             startup
                 .send(CodecConfig {
                     fps,
                     video_extradata: video.extradata().to_vec(),
-                    audio_extradata: audio.extradata().to_vec(),
+                    audio_extradata: audio.data,
                     video_kbps: profile.bitrate_kbps,
-                    audio_kbps,
+                    audio_kbps: audio.bitrate,
                 })
                 .map_err(|_| MediaError::Disconnected)?;
-            let result = run(&shared, &rx, video, audio, &mut meter);
+            let result = run(&shared, &rx, video, &mut meter);
             meter.stats.active = false;
             *shared.meter.lock() = meter.stats;
             if let Err(ref error) = result {
@@ -481,6 +593,7 @@ fn spawn(
     if let Ok(config) = ready.recv() {
         lane.lost_v.store(0, Ordering::Relaxed);
         lane.lost_a.store(0, Ordering::Relaxed);
+        lane.clips.store(0, Ordering::Relaxed);
         Ok((
             Worker {
                 config,
@@ -500,7 +613,6 @@ fn run(
     lane: &Lane,
     rx: &Receiver<Work>,
     mut video: VideoEncoder,
-    mut audio: AudioEncoder,
     meter: &mut Meter,
 ) -> Result<(), MediaError> {
     for event in rx {
@@ -511,15 +623,11 @@ fn run(
                 video.encode(&frame, key, |pkt| meter.video(lane, pkt))?;
                 meter.frame_done(start.elapsed());
             }
-            Work::Audio(frame) => {
-                audio.encode(&frame, |pkt| meter.audio(lane, pkt))?;
-                meter.stats.clipped_samples = audio.clipped_samples();
-            }
+            Work::Audio(unit) => meter.audio(lane, unit),
         }
         *lane.meter.lock() = meter.stats;
     }
     video.flush(|pkt| meter.video(lane, pkt))?;
-    audio.flush(|pkt| meter.audio(lane, pkt))?;
     meter.finish(lane);
     Ok(())
 }

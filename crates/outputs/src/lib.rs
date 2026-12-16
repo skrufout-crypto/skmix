@@ -23,6 +23,10 @@ pub mod sdi_out;
 mod ffi;
 #[cfg(feature = "ffmpeg")]
 pub mod live;
+#[cfg(any(feature = "srt", feature = "ndi"))]
+mod runtime;
+#[cfg(any(feature = "srt", feature = "ndi"))]
+pub use runtime::RuntimeGuards;
 #[cfg(feature = "ffmpeg")]
 pub mod recorder;
 #[cfg(feature = "ffmpeg")]

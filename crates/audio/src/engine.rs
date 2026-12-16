@@ -3,16 +3,32 @@ use crate::{AudioProcessor, AudioStats};
 use crate::{CpalInput, CpalStats};
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use parking_lot::Mutex;
+use skmix_config::AudioConfig;
 use skmix_core::{
-    AudioFrame, AudioSourceSelect, ClockTick, ControlCommand, FramePool, FrameRate, MediaError,
+    AudioFrame, AudioInputId, AudioSourceSelect, ChannelId, ClockTick, ControlCommand, FramePool,
+    FrameRate, MediaError,
 };
 use std::{
     sync::Arc,
     thread::{self, JoinHandle},
 };
 
+#[cfg(feature = "cpal")]
+fn device_name(config: &AudioConfig) -> Option<String> {
+    config
+        .external_device_name
+        .clone()
+        .or_else(|| match &config.source {
+            skmix_config::AudioSource::ExternalCpal { device_name } if !device_name.is_empty() => {
+                Some(device_name.clone())
+            }
+            _ => None,
+        })
+}
+
 enum Request {
     Command(ControlCommand),
+    Replace(ChannelId, Receiver<AudioFrame>),
     Tick(ClockTick, [bool; 4]),
 }
 
@@ -23,6 +39,7 @@ type Receivers = [Receiver<AudioFrame>; 4];
 pub struct AudioEngine {
     requests: Option<Sender<Request>>,
     output: Receiver<AudioFrame>,
+    buses: Receiver<[AudioFrame; 3]>,
     worker: Option<JoinHandle<Result<(), MediaError>>>,
     stats: Arc<Mutex<AudioStats>>,
     #[cfg(feature = "cpal")]
@@ -38,8 +55,40 @@ impl AudioEngine {
             fps,
             inputs,
             pool,
+            None,
             #[cfg(feature = "cpal")]
             None,
+        )
+    }
+
+    /// Start a three-bus session. Each output message contains one complete
+    /// synchronous triplet, so pressure cannot drop only one mix.
+    ///
+    /// # Errors
+    /// Returns device, filter, or thread initialization errors.
+    pub fn start_buses(
+        fps: FrameRate,
+        inputs: Receivers,
+        pool: FramePool,
+        config: AudioConfig,
+    ) -> Result<Self, MediaError> {
+        #[cfg(feature = "cpal")]
+        let external = if config.inputs[4].sends().contains(&true) {
+            CpalInput::start(fps, device_name(&config))?.into()
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cpal"))]
+        if config.inputs[4].sends().contains(&true) {
+            return Err(MediaError::UnsupportedFormat);
+        }
+        Self::spawn(
+            fps,
+            inputs,
+            pool,
+            Some(config),
+            #[cfg(feature = "cpal")]
+            external,
         )
     }
 
@@ -54,17 +103,25 @@ impl AudioEngine {
         pool: FramePool,
         name: Option<String>,
     ) -> Result<Self, MediaError> {
-        Self::spawn(fps, inputs, pool, Some(CpalInput::start(fps, name)?))
+        Self::spawn(fps, inputs, pool, None, Some(CpalInput::start(fps, name)?))
     }
 
     fn spawn(
         fps: FrameRate,
-        inputs: Receivers,
+        mut inputs: Receivers,
         pool: FramePool,
+        config: Option<AudioConfig>,
         #[cfg(feature = "cpal")] external: Option<CpalInput>,
     ) -> Result<Self, MediaError> {
         let mut processor = AudioProcessor::new(fps, pool)?;
-        let (tx, rx) = bounded(32);
+        let multibus = config.is_some();
+        #[cfg(feature = "cpal")]
+        let mut name = config.as_ref().and_then(device_name);
+        if let Some(config) = config {
+            processor.configure(config);
+        }
+        let (tx, rx) = bounded(128);
+        let (buses_tx, buses) = bounded(8);
         let (output_tx, output) = bounded(8);
         let stats = Arc::new(Mutex::new(processor.stats()));
         let snapshot = Arc::clone(&stats);
@@ -79,23 +136,33 @@ impl AudioEngine {
             .spawn(move || {
                 while let Ok(request) = rx.recv() {
                     match request {
+                        Request::Replace(id, rx) => {
+                            inputs[id.index()] = rx;
+                            processor.lanes[id.index()].clear();
+                        }
                         Request::Command(cmd) => {
                             #[cfg(feature = "cpal")]
                             if reader.is_none()
                                 && matches!(
                                     cmd,
                                     ControlCommand::SetAudioSource(AudioSourceSelect::ExternalCpal)
+                                        | ControlCommand::SetInputBusSend(
+                                            AudioInputId::ExternalCpal,
+                                            _,
+                                            true
+                                        )
                                 )
                             {
                                 // This explicit selection is the only lazy start. The
                                 // supervisor opens the device off both real-time paths.
-                                let input = CpalInput::start(fps, None)?;
+                                let input = CpalInput::start(fps, name.take())?;
                                 reader = Some(input.reader());
                                 *owner.lock() = Some(input);
                             }
                             processor.command(cmd);
                         }
                         Request::Tick(tick, active) => {
+                            let started = std::time::Instant::now();
                             for (i, input) in inputs.iter().enumerate() {
                                 // Bound the drain even when a producer is flooding.
                                 for frame in input.try_iter().take(input.len()) {
@@ -108,18 +175,25 @@ impl AudioEngine {
                             if let Some(reader) = &mut reader {
                                 reader.drain(&mut processor.lanes[4]);
                             }
-                            let frame = processor.render(tick, active);
-                            let mut current = snapshot.lock();
-                            match frame {
-                                Ok(audio) => {
-                                    if output_tx.try_send(audio).is_err() {
-                                        processor.stats.output_drops += 1;
-                                    }
+                            let sent = if multibus {
+                                processor
+                                    .render_buses(tick, active)
+                                    .map(|audio| buses_tx.try_send(audio).is_ok())
+                            } else {
+                                processor
+                                    .render(tick, active)
+                                    .map(|audio| output_tx.try_send(audio).is_ok())
+                            };
+                            match sent {
+                                Ok(true) => {}
+                                Ok(false) | Err(MediaError::PoolExhausted) => {
+                                    processor.stats.output_drops += 1;
                                 }
-                                Err(MediaError::PoolExhausted) => processor.stats.output_drops += 1,
                                 Err(error) => return Err(error),
                             }
-                            *current = processor.stats();
+                            processor.stats.process_ns =
+                                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            *snapshot.lock() = processor.stats();
                         }
                     }
                 }
@@ -128,6 +202,7 @@ impl AudioEngine {
         Ok(Self {
             requests: Some(tx),
             output,
+            buses,
             worker: Some(worker),
             stats,
             #[cfg(feature = "cpal")]
@@ -156,6 +231,7 @@ impl AudioEngine {
         if matches!(
             cmd,
             ControlCommand::SetAudioSource(AudioSourceSelect::ExternalCpal)
+                | ControlCommand::SetInputBusSend(AudioInputId::ExternalCpal, _, true)
         ) {
             return Err(MediaError::UnsupportedFormat);
         }
@@ -167,6 +243,18 @@ impl AudioEngine {
     /// Returns a full queue or disconnected worker without blocking.
     pub fn tick(&self, tick: ClockTick, active: [bool; 4]) -> Result<(), MediaError> {
         self.send(Request::Tick(tick, active))
+    }
+
+    /// Replace one source without affecting the other four PLLs.
+    /// # Errors
+    /// Returns backpressure or a disconnected audio worker.
+    pub fn replace_input(&self, id: ChannelId, rx: Receiver<AudioFrame>) -> Result<(), MediaError> {
+        self.send(Request::Replace(id, rx))
+    }
+
+    #[must_use]
+    pub fn buses(&self) -> &Receiver<[AudioFrame; 3]> {
+        &self.buses
     }
 
     #[must_use]

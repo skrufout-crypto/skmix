@@ -205,6 +205,7 @@ impl Codec {
                 && (pkt.flags & av::AV_PKT_FLAG_KEY) != 0
                 && video::has_idr(&bytes);
             let packet = EncodedPacket {
+                audio_bus: skmix_core::AudioBusId::Master,
                 kind: self.output,
                 data: bytes,
                 pts,

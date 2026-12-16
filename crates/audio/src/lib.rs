@@ -7,6 +7,7 @@ mod engine;
 #[cfg(feature = "cpal")]
 mod external;
 mod lane;
+mod loudness;
 mod process;
 
 pub use engine::AudioEngine;

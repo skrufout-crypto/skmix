@@ -66,6 +66,7 @@ fn unavailable_or_invalid_output_does_not_retain_media() {
     let (v, a) = frames(&pools);
     for name in ["", "  ", "invalid\0name"] {
         let mut output = NdiOutput::new(&NdiOutputConfig {
+            audio_bus: skmix_core::AudioBusId::Master,
             enabled: true,
             sender_name: name.into(),
         });
@@ -104,6 +105,7 @@ fn discover(tag: &str) -> String {
 fn ndi_real_loopback() {
     let tag = format!("SKMIX Synthetic {}", std::process::id());
     let mut output = NdiOutput::start(&NdiOutputConfig {
+        audio_bus: skmix_core::AudioBusId::Master,
         enabled: true,
         sender_name: tag.clone(),
     })

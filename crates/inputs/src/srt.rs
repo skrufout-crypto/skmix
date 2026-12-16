@@ -8,11 +8,11 @@ use std::{
 use skmix_config::{SecretString, SrtMode};
 use skmix_core::{ChannelId, InputSender, InputStatus, MediaError, ReconnectBackoff, VideoInput};
 
-pub use crate::ffi::srt::SrtStats;
+pub use crate::ffi::srt::{SrtRuntime, SrtStats};
 use crate::{
     ffi::{
         ffmpeg::{DecodeDevice, Decoder},
-        srt::{Listener, SrtRuntime, SrtSocket},
+        srt::{Listener, SrtSocket},
     },
     playback::{Mode, Playback},
     worker::Worker,

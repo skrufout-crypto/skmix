@@ -256,3 +256,204 @@ fn independent_recording_restarts_without_reopening_stream() {
         assert_eq!(pkt.is_keyframe, i == 0);
     }
 }
+
+fn tones(pool: &FramePool, n: i32) -> [AudioFrame; 3] {
+    [1000.0, 440.0, 2000.0].map(|hz| {
+        let mut lease = pool.try_acquire().unwrap();
+        for (i, pair) in (0..800).zip(lease.as_mut_slice().chunks_exact_mut(8)) {
+            let time = f64::from(n * 800 + i) / 48_000.0;
+            #[allow(clippy::cast_possible_truncation)]
+            let value = (0.2 * (time * hz * std::f64::consts::TAU).sin()) as f32;
+            pair[..4].copy_from_slice(&value.to_le_bytes());
+            pair[4..].copy_from_slice(&value.to_le_bytes());
+        }
+        AudioFrame::new(
+            lease.into_shared(),
+            AudioFormat::STEREO_48K,
+            800,
+            Pts90k(i64::from(n) * 1500),
+            Instant::now(),
+            n.unsigned_abs().into(),
+        )
+        .unwrap()
+    })
+}
+
+fn tick(pipe: &EncodePipeline, v: &mut VideoFrame, mix: &[AudioFrame; 3], n: i32) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(8);
+    while pipe.stats().stream.frames + 4 < u64::from(n.unsigned_abs()) {
+        assert!(Instant::now() < deadline, "encoder stalled");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    v.pts = mix[0].pts;
+    pipe.try_video(v).unwrap();
+    pipe.try_audio_buses(mix).unwrap();
+}
+
+#[test]
+fn three_distinct_aac_streams_match_isolated_codecs_and_share_one_video() {
+    use skmix_core::AudioBusId;
+    let pipe = EncodePipeline::new(&cpu(), FrameRate::Fps60, 192).unwrap();
+    let mut v = video();
+    let queues = AudioBusId::ALL.map(|bus| {
+        let q = PacketQueue::new(128);
+        pipe.attach_bus(OutputId::ALL[bus.index()], q.clone(), bus)
+            .unwrap();
+        q
+    });
+    let clone_q = PacketQueue::new(128);
+    pipe.attach_bus(OutputId::Srt, clone_q.clone(), AudioBusId::BusA)
+        .unwrap();
+    assert_eq!(pipe.stats().active_video_encoders, 1);
+    assert_eq!(pipe.stats().active_aac_encoders, 3);
+    let pool = FramePool::new("tones", 96, 6400);
+    let mut refs = AudioBusId::ALL.map(|_| (encode::AudioEncoder::new(192).unwrap(), Vec::new()));
+    for n in 0..48 {
+        let mix = tones(&pool, n);
+        tick(&pipe, &mut v, &mix, n);
+        for ((enc, reference), block) in refs.iter_mut().zip(&mix) {
+            enc.encode(block, |p| reference.push(p)).unwrap();
+        }
+    }
+    pipe.stop().unwrap();
+    assert_eq!(
+        pipe.stats().active_video_encoders + pipe.stats().active_aac_encoders,
+        0
+    );
+    assert_eq!(pool.stats().in_use, 0);
+    let mut common = Vec::new();
+    for (i, ((mut enc, mut reference), q)) in refs.into_iter().zip(queues).enumerate() {
+        enc.flush(|p| reference.push(p)).unwrap();
+        let mut expected = reference.into_iter().filter(|p| p.pts.0 >= 0);
+        let mut video_index = 0;
+        let mut audio_count = 0;
+        while let Some(p) = q.try_pop() {
+            if i == 1 {
+                assert!(Arc::ptr_eq(&p, &clone_q.try_pop().unwrap()));
+            }
+            if p.kind == StreamKind::VideoH264 {
+                if i == 0 {
+                    common.push(p);
+                } else {
+                    assert!(Arc::ptr_eq(&p, &common[video_index]));
+                }
+                video_index += 1;
+            } else {
+                let target = expected.next().unwrap();
+                assert_eq!(p.audio_bus, AudioBusId::ALL[i]);
+                assert_eq!(p.pts, target.pts);
+                assert_eq!(p.data, target.data, "unexpected signal on bus {i}");
+                audio_count += 1;
+            }
+        }
+        assert_eq!(video_index, 48);
+        assert!(expected.next().is_none());
+        assert!(audio_count >= 37);
+    }
+    assert!(clone_q.is_empty());
+    assert_eq!(
+        pipe.stats().stream.dropped_audio + pipe.stats().stream.dropped_video,
+        0
+    );
+    println!("Stream H264=1 AAC=3, 1000/440/2000 Hz: packets byte-exact vs three isolated AAC encoders. RTMP2+SRT share BusA. 48 video packets shared across four subscriptions, drops=0.");
+}
+
+#[test]
+fn hot_subscriptions_preserve_the_aac_grid_when_a_bus_restarts() {
+    use skmix_core::AudioBusId;
+    let pipe = EncodePipeline::new(&cpu(), FrameRate::Fps60, 192).unwrap();
+    let mut v = video();
+    let pool = FramePool::new("tones", 96, 6400);
+    let q = PacketQueue::new(200);
+    pipe.attach(OutputId::Rtmp1, PacketQueue::new(200)).unwrap();
+    pipe.attach_bus(OutputId::Rtmp2, q.clone(), AudioBusId::BusA)
+        .unwrap();
+    let mut invalid = tones(&pool, 0);
+    invalid[1].pts = Pts90k(1);
+    assert!(pipe.try_audio_buses(&invalid).is_err());
+    for n in 0..80 {
+        if n == 21 {
+            pipe.set_audio_bus(OutputId::Rtmp2, AudioBusId::Master)
+                .unwrap();
+            assert_eq!(pipe.stats().active_aac_encoders, 1);
+        } else if n == 41 {
+            pipe.set_audio_bus(OutputId::Rtmp2, AudioBusId::BusA)
+                .unwrap();
+            assert_eq!(pipe.stats().active_aac_encoders, 2);
+        }
+        tick(&pipe, &mut v, &tones(&pool, n), n);
+    }
+    pipe.stop().unwrap();
+    let mut seq = Vec::new();
+    let mut previous = None;
+    let mut videos = 0;
+    while let Some(p) = q.try_pop() {
+        if p.kind == StreamKind::AudioAac {
+            if let Some(last) = previous {
+                assert_eq!(p.pts.0, last + 1920);
+            }
+            previous = Some(p.pts.0);
+            seq.push(p.audio_bus);
+        } else {
+            videos += 1;
+        }
+    }
+    seq.dedup();
+    assert_eq!(
+        seq,
+        [AudioBusId::BusA, AudioBusId::Master, AudioBusId::BusA]
+    );
+    assert_eq!(videos, 80);
+    println!("AAC BusA -> Master -> cold BusA: continuous 1920 PTS step, 80/80 H264");
+}
+
+#[test]
+fn independent_video_reuses_the_same_bus_until_last_consumer_detaches() {
+    use skmix_core::AudioBusId;
+    let mut cfg = cpu();
+    cfg.recording_mode = RecordingMode::Independent(cfg.stream.clone());
+    let mut pipe = EncodePipeline::new(&cfg, FrameRate::Fps60, 192).unwrap();
+    pipe.attach_bus(OutputId::Recorder, PacketQueue::new(32), AudioBusId::BusB)
+        .unwrap();
+    pipe.attach_bus(OutputId::Rtmp1, PacketQueue::new(32), AudioBusId::BusB)
+        .unwrap();
+    assert_eq!(pipe.stats().active_video_encoders, 2);
+    assert_eq!(pipe.stats().active_aac_encoders, 1);
+    pipe.configure(&cpu(), 256).unwrap();
+    pipe.detach(OutputId::Recorder).unwrap();
+    assert_eq!(pipe.stats().active_video_encoders, 1);
+    assert_eq!(pipe.stats().active_aac_encoders, 1);
+    pipe.detach(OutputId::Rtmp1).unwrap();
+    assert_eq!(pipe.stats().active_aac_encoders, 0);
+    let info = pipe
+        .attach(OutputId::Recorder, PacketQueue::new(32))
+        .unwrap();
+    assert_eq!(info.audio_kbps, 256);
+    assert!(!pipe.stats().record.active);
+    pipe.stop().unwrap();
+}
+
+#[test]
+fn failed_aac_session_can_be_started_again_after_detach() {
+    let pipe = EncodePipeline::new(&cpu(), FrameRate::Fps60, 192).unwrap();
+    let id = OutputId::Rtmp1;
+    pipe.attach(id, PacketQueue::new(8)).unwrap();
+    let mut bad = audio();
+    bad.format.channels = 1;
+    pipe.try_audio(&bad).unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    while !pipe.failed(id) {
+        assert!(
+            Instant::now() < deadline,
+            "AAC must reject a malformed frame"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(pipe.detach(id).is_err());
+    pipe.attach(id, PacketQueue::new(8)).unwrap();
+    pipe.try_video(&video()).unwrap();
+    pipe.try_audio(&audio()).unwrap();
+    pipe.stop().unwrap();
+    assert_eq!(pipe.stats().stream.video_packets, 1);
+    assert!(pipe.stats().stream.audio_packets >= 1);
+}

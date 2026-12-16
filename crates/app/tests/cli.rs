@@ -16,7 +16,7 @@ const KEY: &str = "SECRET_TEST_KEY_123";
 const PASSPHRASE: &str = "srt-test-secret-456";
 
 fn app(dir: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_app"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_skmix"));
     command.current_dir(dir).env_remove("RUST_LOG");
     command
 }
@@ -160,6 +160,7 @@ fn daily_file_and_stdout_are_flushed_filtered_and_secret_free() {
             "--config",
             "session.toml",
             "--headless",
+            "--check-session",
             "--log-level",
             "debug",
             "--log-dir",
@@ -193,7 +194,13 @@ fn startup_recovers_a_backup_but_explicit_validation_rejects_malformed_toml() {
     )
     .unwrap();
     let startup = app(dir.path())
-        .args(["--config", "session.toml", "--log-level", "trace"])
+        .args([
+            "--config",
+            "session.toml",
+            "--check-session",
+            "--log-level",
+            "trace",
+        ])
         .output()
         .unwrap();
     assert!(startup.status.success());
@@ -217,12 +224,16 @@ fn startup_recovers_a_backup_but_explicit_validation_rejects_malformed_toml() {
 #[test]
 fn environment_filter_and_target_directives_are_respected() {
     let dir = tempdir().unwrap();
-    let quiet = app(dir.path()).env("RUST_LOG", "warn").output().unwrap();
+    let quiet = app(dir.path())
+        .arg("--check-session")
+        .env("RUST_LOG", "warn")
+        .output()
+        .unwrap();
     assert!(quiet.status.success());
     assert_eq!(quiet.stdout, b"");
     let verbose = app(dir.path())
         .env("RUST_LOG", "app=debug")
-        .args(["--log-level", "warn"])
+        .args(["--check-session", "--log-level", "warn"])
         .output()
         .unwrap();
     assert!(verbose.status.success());

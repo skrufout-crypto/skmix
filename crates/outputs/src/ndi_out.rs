@@ -99,6 +99,7 @@ impl NdiSender {
     #[cfg(all(test, feature = "ffmpeg", feature = "decklink", decklink_output_mock))]
     pub(crate) fn loopback(demand: &mixer::UyvyDemand) -> Self {
         let mut output = Self::new(&NdiOutputConfig {
+            audio_bus: skmix_core::AudioBusId::Master,
             enabled: true,
             sender_name: "NDI test".into(),
         });
@@ -136,6 +137,13 @@ impl NdiSender {
     }
 
     #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| !worker.join.is_finished())
+    }
+
+    #[must_use]
     pub fn stats(&self) -> NdiStats {
         let frames = self.counters.frames.load(Relaxed);
         NdiStats {
@@ -164,7 +172,13 @@ impl NdiSender {
                 if Instant::now() >= deadline {
                     // This worker owns its native handle and its SDK guard.
                     // Do not share counters with a subsequent restart.
-                    self.counters = Arc::default();
+                    let stats = self.stats();
+                    self.counters = Arc::new(Counters {
+                        frames: stats.frames.into(),
+                        dropped: stats.dropped.into(),
+                        bytes: stats.bytes.into(),
+                        connections: 0.into(),
+                    });
                     return Err(MediaError::Timeout);
                 }
                 thread::sleep(Duration::from_millis(1));

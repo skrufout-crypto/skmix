@@ -10,8 +10,8 @@ use encode::{EncodeHandle, EncodePipeline, EncodeStats, EncoderStats};
 use mixer::{MixerSink, ProgramFrame};
 use skmix_config::{AppConfig, OutputsConfig, VideoBackend};
 use skmix_core::{
-    AudioFrame, BoundedPacketQueue, ControlCommand, EncodeMetrics, MediaError, OutputId,
-    OutputMetrics, OutputStatus, RecordingMetrics, TelemetrySnapshot, TransportMetrics,
+    AudioBusId, AudioFrame, BoundedPacketQueue, ControlCommand, EncodeMetrics, MediaError,
+    OutputId, OutputMetrics, OutputStatus, RecordingMetrics, TelemetrySnapshot, TransportMetrics,
 };
 use std::time::{Duration, Instant};
 #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
@@ -24,6 +24,15 @@ use raw::{RawControl, RawSink};
 #[path = "live_shared_test.rs"]
 mod shared_test;
 
+#[cfg(any(
+    feature = "ndi",
+    feature = "decklink",
+    feature = "aja-ntv2",
+    feature = "hdmi"
+))]
+#[path = "live_bus.rs"]
+mod bus;
+
 const PACKET_SLOTS: usize = 180;
 const STOP_BUDGET: Duration = Duration::from_millis(485);
 
@@ -35,12 +44,15 @@ pub struct ProgramSink {
     raw: RawSink,
     #[cfg(feature = "hdmi")]
     hdmi: Option<crate::hdmi_out::HdmiFeed>,
+    #[cfg(feature = "hdmi")]
+    hdmi_bus: bus::Ramp,
 }
 
 #[cfg(feature = "hdmi")]
 impl ProgramSink {
     /// The window and the event loop stay on the application thread.
     pub fn set_hdmi(&mut self, feed: Option<crate::hdmi_out::HdmiFeed>) {
+        self.hdmi_bus.reset();
         self.hdmi = feed;
     }
 }
@@ -51,9 +63,8 @@ impl MixerSink for ProgramSink {
         self.raw.scheduled()
     }
 
-    #[cfg(feature = "hdmi")]
     fn wants_nv12(&self) -> bool {
-        self.hdmi.is_none() || self.encoder.needs_video()
+        self.encoder.needs_video()
     }
 
     fn wants_uyvy(&self) -> Option<bool> {
@@ -70,13 +81,18 @@ impl MixerSink for ProgramSink {
     }
 
     fn audio(&mut self, frame: AudioFrame) {
-        let _ = self.encoder.try_audio(&frame);
+        self.audio_buses([frame.clone(), frame.clone(), frame]);
+    }
+    fn audio_buses(&mut self, frames: [AudioFrame; 3]) {
+        let _ = self.encoder.try_audio_buses(&frames);
         #[cfg(feature = "hdmi")]
         if let Some(feed) = &self.hdmi {
-            let _ = feed.submit_audio(&frame);
+            if let Ok(frame) = self.hdmi_bus.select(&frames) {
+                let _ = feed.submit_audio(&frame);
+            }
         }
         #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
-        self.raw.audio(frame);
+        self.raw.audio(frames);
     }
 
     #[cfg(feature = "hdmi")]
@@ -94,13 +110,17 @@ pub struct Broadcast {
     encoders: EncodePipeline,
     workers: [Option<OutputWorker>; 4],
     last: [Option<OutputStats>; 4],
-    // Keep libsrt initialized for subsequent output starts. Its process-wide
-    // cleanup can take one second even with zero connected sockets.
-    #[cfg(feature = "srt")]
-    runtime: Option<crate::srt_out::SrtRuntime>,
+    #[cfg(any(feature = "srt", feature = "ndi"))]
+    runtime: crate::RuntimeGuards,
+    #[cfg(any(
+        feature = "ndi",
+        feature = "decklink",
+        feature = "aja-ntv2",
+        feature = "hdmi"
+    ))]
+    routes: bus::Routes,
     #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
     raw: RawControl,
-    #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
     fps: skmix_core::FrameRate,
     #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
     last_sdi: SdiStats,
@@ -115,16 +135,25 @@ impl Broadcast {
     /// # Errors
     /// Returns configuration or worker creation errors.
     pub fn new(cfg: &AppConfig) -> Result<(Self, ProgramSink), MediaError> {
+        #[cfg(any(
+            feature = "ndi",
+            feature = "decklink",
+            feature = "aja-ntv2",
+            feature = "hdmi"
+        ))]
+        let routes = bus::Routes::new(&cfg.outputs);
         let encoders =
             EncodePipeline::new(&cfg.encode, cfg.project.fps, cfg.audio.aac_bitrate_kbps)?;
         #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
-        let (raw, consumer) = RawControl::new();
+        let (raw, consumer) = RawControl::new(&routes);
         let sink = ProgramSink {
             encoder: encoders.handle(),
             #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
             raw: consumer,
             #[cfg(feature = "hdmi")]
             hdmi: None,
+            #[cfg(feature = "hdmi")]
+            hdmi_bus: bus::Ramp::new(OutputId::Hdmi, &routes),
         };
         Ok((
             Self {
@@ -132,11 +161,17 @@ impl Broadcast {
                 cfg: cfg.outputs.clone(),
                 workers: std::array::from_fn(|_| None),
                 last: std::array::from_fn(|_| None),
-                #[cfg(feature = "srt")]
-                runtime: None,
+                #[cfg(any(feature = "srt", feature = "ndi"))]
+                runtime: crate::RuntimeGuards::default(),
+                #[cfg(any(
+                    feature = "ndi",
+                    feature = "decklink",
+                    feature = "aja-ntv2",
+                    feature = "hdmi"
+                ))]
+                routes,
                 #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
                 raw,
-                #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
                 fps: cfg.project.fps,
                 #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
                 last_sdi: SdiStats::default(),
@@ -146,6 +181,49 @@ impl Broadcast {
             },
             sink,
         ))
+    }
+
+    /// Apply a validated draft without restarting existing transports.
+    /// New addresses, recording paths and encoder profiles are picked up at
+    /// the next start. The audio route of each live output changes now.
+    /// # Errors
+    /// Changing the project clock requires restarting the session. A failed
+    /// bus activation leaves that destination on its previous mix.
+    pub fn configure(&mut self, cfg: &AppConfig) -> Result<(), MediaError> {
+        if self.fps != cfg.project.fps {
+            return Err(MediaError::InvalidConfig(
+                "output session requires a fixed project clock".into(),
+            ));
+        }
+        self.encoders
+            .configure(&cfg.encode, cfg.audio.aac_bitrate_kbps)?;
+        for id in OutputId::ALL {
+            self.set_audio_bus(id, cfg.outputs.audio_bus(id))?;
+        }
+        self.cfg.clone_from(&cfg.outputs);
+        Ok(())
+    }
+
+    /// # Errors
+    /// A closed session or an AAC startup failure. Idle routes are staged.
+    pub fn set_audio_bus(&mut self, id: OutputId, bus: AudioBusId) -> Result<(), MediaError> {
+        if self.stopped {
+            return Err(MediaError::Disconnected);
+        }
+        if self.cfg.audio_bus(id) != bus {
+            if self.workers.get(id.index()).is_some_and(Option::is_some) {
+                self.encoders.set_audio_bus(id, bus)?;
+            }
+            #[cfg(any(
+                feature = "ndi",
+                feature = "decklink",
+                feature = "aja-ntv2",
+                feature = "hdmi"
+            ))]
+            self.routes.set(id, bus);
+            self.cfg.set_audio_bus(id, bus);
+        }
+        Ok(())
     }
 
     /// # Errors
@@ -166,6 +244,8 @@ impl Broadcast {
         if self.stopped {
             return Err(MediaError::Disconnected);
         }
+        #[cfg(any(feature = "ndi", feature = "srt"))]
+        self.runtime.ensure(id)?;
         #[cfg(feature = "ndi")]
         if id == OutputId::Ndi {
             if self.raw.ndi.read().is_none() {
@@ -190,17 +270,15 @@ impl Broadcast {
         if worker.is_some() {
             return Ok(());
         }
-        #[cfg(feature = "srt")]
-        if id == OutputId::Srt && self.runtime.is_none() {
-            self.runtime = Some(crate::srt_out::SrtRuntime::acquire()?);
-        }
         // Absorb short filesystem stalls without increasing network latency.
         let queue = BoundedPacketQueue::new(if id == OutputId::Recorder {
             512
         } else {
             PACKET_SLOTS
         });
-        let codec = self.encoders.attach(id, queue.clone())?;
+        let codec = self
+            .encoders
+            .attach_bus(id, queue.clone(), self.cfg.audio_bus(id))?;
         match OutputWorker::start(id, &self.cfg, codec, queue) {
             Ok(active) => {
                 *worker = Some(active);
@@ -218,6 +296,7 @@ impl Broadcast {
     /// Only output lifetime and encoder control commands are accepted.
     pub fn command(&mut self, cmd: &ControlCommand) -> Result<(), MediaError> {
         match cmd {
+            ControlCommand::SetOutputAudioBus(id, bus) => self.set_audio_bus(*id, *bus),
             ControlCommand::StartOutput(id) => self.start(*id),
             ControlCommand::StopOutput(id) => self.stop_output(*id),
             ControlCommand::RequestEncoderKeyframe => self.encoders.request_keyframe(),
@@ -288,7 +367,31 @@ impl Broadcast {
                 tracing::warn!(?id, "output terminated with an error");
             }
         }
+        #[cfg(feature = "ndi")]
+        if self
+            .raw
+            .ndi
+            .read()
+            .as_ref()
+            .is_some_and(|out| !out.is_running())
+        {
+            result = result.and(self.stop_output(OutputId::Ndi));
+            self.raw.ndi.failure();
+        }
+        #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
+        if self
+            .raw
+            .sdi
+            .read()
+            .as_ref()
+            .is_some_and(|out| !out.is_running())
+        {
+            result = result.and(self.stop_output(OutputId::Sdi));
+            self.raw.sdi.failure();
+        }
         let stats = self.encoders();
+        snapshot.active_video_encoders = stats.active_video_encoders;
+        snapshot.active_aac_encoders = stats.active_aac_encoders;
         snapshot.encoders = [metrics(&stats.stream), metrics(&stats.record)];
         let mut network_idr = None;
         for id in OutputId::ALL.into_iter().take(4) {
@@ -331,11 +434,9 @@ impl Broadcast {
         {
             let n = self.ndi();
             snapshot.outputs[OutputId::Ndi.index()] = (
-                if self.raw.ndi.read().is_some() {
-                    OutputStatus::Running
-                } else {
-                    OutputStatus::Stopped
-                },
+                self.raw
+                    .ndi
+                    .status(NdiOutput::is_running, "NDI worker failed"),
                 OutputMetrics {
                     packets_sent: n.frames,
                     bytes_sent: n.bytes,
@@ -369,7 +470,7 @@ impl Broadcast {
         if id == OutputId::Ndi {
             let output = self.raw.ndi.take();
             if let Some(mut worker) = output {
-                let result = worker.stop();
+                let result = worker.stop().inspect_err(|_| self.raw.ndi.failure());
                 self.last_ndi = worker.stats();
                 return result;
             }
@@ -378,7 +479,7 @@ impl Broadcast {
         #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
         if id == OutputId::Sdi {
             if let Some(mut out) = self.raw.sdi.take() {
-                let result = out.stop();
+                let result = out.stop().inspect_err(|_| self.raw.sdi.failure());
                 self.last_sdi = out.stats();
                 return result;
             }
@@ -412,10 +513,11 @@ impl Broadcast {
             #[cfg(feature = "ndi")]
             {
                 let last = &mut self.last_ndi;
+                let port = &self.raw.ndi;
                 let output = self.raw.ndi.take();
                 if let Some(mut out) = output {
                     joins.push(scope.spawn(move || {
-                        let stop = out.stop_until(deadline);
+                        let stop = out.stop_until(deadline).inspect_err(|_| port.failure());
                         *last = out.stats();
                         stop
                     }));
@@ -424,8 +526,9 @@ impl Broadcast {
             #[cfg(any(feature = "decklink", feature = "aja-ntv2"))]
             if let Some(mut out) = self.raw.sdi.take() {
                 let last = &mut self.last_sdi;
+                let port = &self.raw.sdi;
                 joins.push(scope.spawn(move || {
-                    let result = out.stop();
+                    let result = out.stop().inspect_err(|_| port.failure());
                     *last = out.stats();
                     result
                 }));

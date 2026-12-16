@@ -7,3 +7,21 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = []
+gui = [
+    "dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:winit", "dep:wgpu",
+    "dep:mixer", "mixer/gpu", "dep:outputs", "outputs/hdmi",
+]
+
+[dependencies]
+skmix_config.workspace = true
+skmix_core.workspace = true
+egui = { version = "0.31", optional = true }
+egui-winit = { version = "0.31", default-features = false, features = ["clipboard", "x11", "wayland"], optional = true }
+egui-wgpu = { version = "0.31", optional = true }
+winit = { version = "0.30", optional = true }
+wgpu = { version = "24", optional = true }
+mixer = { path = "../mixer", default-features = false, optional = true }
+outputs = { workspace = true, optional = true }

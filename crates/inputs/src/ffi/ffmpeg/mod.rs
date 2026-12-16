@@ -21,6 +21,7 @@ use skmix_core::{AudioFrame, FramePool, MediaError, Pts90k, VideoFrame};
 
 use self::{audio::Audio, codec::Codec, demux::Demux};
 pub(crate) use codec::DecodeDevice;
+pub use codec::DecodeSession;
 
 type Time = av::AVRational;
 const TICKS: Time = Time {

@@ -562,6 +562,7 @@ mod tests {
     fn gate_requires_a_real_idr_and_preserves_decode_offset() {
         let mut gate = IdGate::default();
         let mut packet = EncodedPacket {
+            audio_bus: skmix_core::AudioBusId::Master,
             kind: StreamKind::VideoH264,
             data: Arc::new(vec![0, 0, 0, 1, 0x41]),
             pts: Pts90k(90_000),

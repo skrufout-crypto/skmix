@@ -314,6 +314,13 @@ impl MixerEngine {
         }))
     }
 
+    pub(super) fn reset_input(&mut self, channel: ChannelId) {
+        let i = channel.index();
+        self.lanes[i] = Lane::default();
+        self.metrics.slates[i] = true;
+        self.inputs[i] = (InputStatus::Idle, InputMetrics::default());
+    }
+
     fn update(
         &mut self,
         i: usize,

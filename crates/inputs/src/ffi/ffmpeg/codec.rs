@@ -1,4 +1,8 @@
-use std::{ffi::CStr, ptr};
+use std::{
+    ffi::CStr,
+    ptr,
+    sync::{atomic::AtomicPtr, Mutex, PoisonError},
+};
 
 use skmix_core::MediaError;
 
@@ -33,6 +37,50 @@ extern "C" fn select_format(_: *mut av::AVCodecContext, mut formats: *const Pix)
     software
 }
 
+// Only the reference-counted hardware device is shared. Every access to
+// the cache entry is protected by the same lock, including the final unref.
+struct Cache {
+    sessions: usize,
+    device: AtomicPtr<av::AVBufferRef>,
+}
+
+static CACHE: Mutex<Cache> = Mutex::new(Cache {
+    sessions: 0,
+    device: AtomicPtr::new(ptr::null_mut()),
+});
+
+/// Retain the lazily created `FFmpeg` hardware device across input swaps.
+/// Software-only sessions do not allocate a device.
+#[derive(Default)]
+pub struct DecodeSession {
+    retained: bool,
+}
+
+impl DecodeSession {
+    #[must_use]
+    pub fn retain() -> Self {
+        CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sessions += 1;
+        Self { retained: true }
+    }
+}
+
+impl Drop for DecodeSession {
+    fn drop(&mut self) {
+        if self.retained {
+            let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.sessions -= 1;
+            if cache.sessions == 0 {
+                // SAFETY: The lock gives exclusive access to this reference.
+                // All remaining workers hold independent AVBufferRefs.
+                unsafe { av::av_buffer_unref(cache.device.get_mut()) };
+            }
+        }
+    }
+}
+
 /// One device reference for a channel worker. Each codec owns its own
 /// reference, decode surfaces and frame pools, even on a reconnect.
 pub(crate) struct DecodeDevice(*mut av::AVBufferRef);
@@ -40,6 +88,37 @@ pub(crate) struct DecodeDevice(*mut av::AVBufferRef);
 impl Default for DecodeDevice {
     fn default() -> Self {
         Self(ptr::null_mut())
+    }
+}
+
+impl DecodeDevice {
+    fn prepare(&mut self) -> Result<(), MediaError> {
+        if !self.0.is_null() {
+            return Ok(());
+        }
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = cache.sessions > 0;
+        let root = cache.device.get_mut();
+        // SAFETY: Only this function creates the root, while holding the
+        // cache lock. The decoder always takes a separate counted reference.
+        // Standalone users acquire a private reference without caching it.
+        unsafe {
+            if root.is_null() {
+                let dst = if shared { &mut *root } else { &mut self.0 };
+                check(
+                    av::av_hwdevice_ctx_create(dst, GPU.0, ptr::null(), ptr::null_mut(), 0),
+                    "open hardware decoder",
+                )
+                .map_err(|_| MediaError::DeviceUnavailable)?;
+            }
+            if shared {
+                self.0 = av::av_buffer_ref(*root);
+            }
+        }
+        if self.0.is_null() {
+            return Err(MediaError::DeviceUnavailable);
+        }
+        Ok(())
     }
 }
 
@@ -117,17 +196,7 @@ impl Codec {
             (*ctx).thread_count = 2;
             (*ctx).thread_type = av::FF_THREAD_SLICE;
             if let Some(device) = device {
-                if device.0.is_null()
-                    && av::av_hwdevice_ctx_create(
-                        &raw mut device.0,
-                        GPU.0,
-                        ptr::null(),
-                        ptr::null_mut(),
-                        0,
-                    ) < 0
-                {
-                    return Err(MediaError::DeviceUnavailable);
-                }
+                device.prepare()?;
                 (*ctx).hw_device_ctx = av::av_buffer_ref(device.0);
                 if (*ctx).hw_device_ctx.is_null() {
                     return Err(MediaError::DeviceUnavailable);

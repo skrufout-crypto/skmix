@@ -93,6 +93,91 @@ gain_db = 0.0
 muted = false
 aac_bitrate_kbps = 256
 
+[[audio.inputs]]
+gain_db = 0.0
+muted = false
+afv = true
+send_master = true
+send_a = false
+send_b = false
+
+[audio.inputs.channel_matrix]
+l_to_l = true
+l_to_r = false
+r_to_l = false
+r_to_r = true
+
+[[audio.inputs]]
+gain_db = 0.0
+muted = false
+afv = true
+send_master = true
+send_a = false
+send_b = false
+
+[audio.inputs.channel_matrix]
+l_to_l = true
+l_to_r = false
+r_to_l = false
+r_to_r = true
+
+[[audio.inputs]]
+gain_db = 0.0
+muted = false
+afv = true
+send_master = true
+send_a = false
+send_b = false
+
+[audio.inputs.channel_matrix]
+l_to_l = true
+l_to_r = false
+r_to_l = false
+r_to_r = true
+
+[[audio.inputs]]
+gain_db = 0.0
+muted = false
+afv = true
+send_master = true
+send_a = false
+send_b = false
+
+[audio.inputs.channel_matrix]
+l_to_l = true
+l_to_r = false
+r_to_l = false
+r_to_r = true
+
+[[audio.inputs]]
+gain_db = 0.0
+muted = false
+afv = false
+send_master = false
+send_a = false
+send_b = false
+
+[audio.inputs.channel_matrix]
+l_to_l = true
+l_to_r = false
+r_to_l = false
+r_to_r = true
+
+[[audio.buses]]
+gain_db = 0.0
+muted = false
+target_lufs = -23.0
+
+[[audio.buses]]
+gain_db = 0.0
+muted = false
+target_lufs = -23.0
+
+[[audio.buses]]
+gain_db = 0.0
+muted = false
+target_lufs = -23.0
+
 [encode]
 latency_preset = "MaxQuality"
 
@@ -123,6 +208,7 @@ aq_mode = 3
 multipass = false
 
 [[outputs.rtmp]]
+audio_bus = "Master"
 enabled = false
 name = "RTMP 1"
 url = "rtmp://localhost/live"
@@ -130,6 +216,7 @@ stream_key = ""
 rw_timeout_ms = 5000
 
 [[outputs.rtmp]]
+audio_bus = "Master"
 enabled = false
 name = "RTMP 2"
 url = "rtmps://localhost/live"
@@ -137,6 +224,7 @@ stream_key = ""
 rw_timeout_ms = 5000
 
 [outputs.recording]
+audio_bus = "Master"
 enabled = false
 output_dir = "recordings"
 container = "Mkv"
@@ -144,6 +232,7 @@ filename_template = "SKMIX_%Y%m%d_%H%M%S"
 min_free_space_mb = 500
 
 [outputs.srt]
+audio_bus = "Master"
 enabled = false
 mode = "Caller"
 address = "127.0.0.1"
@@ -151,10 +240,12 @@ port = 9000
 latency_ms = 120
 
 [outputs.ndi]
+audio_bus = "Master"
 enabled = false
 sender_name = "SKMIX"
 
 [outputs.sdi]
+audio_bus = "Master"
 enabled = false
 
 [outputs.sdi.target]
@@ -165,5 +256,6 @@ pixel_format = "V210"
 preroll_frames = 3
 
 [outputs.hdmi]
+audio_bus = "Master"
 enabled = false
 monitor_index = 0

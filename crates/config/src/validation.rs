@@ -58,6 +58,28 @@ impl AppConfig {
             128,
             320,
         );
+        for (i, input) in self.audio.inputs.iter().enumerate() {
+            checks.range(
+                format!("audio.inputs[{i}].gain_db"),
+                input.gain_db,
+                -60.0,
+                12.0,
+            );
+        }
+        for (i, bus) in self.audio.buses.iter().enumerate() {
+            checks.range(
+                format!("audio.buses[{i}].gain_db"),
+                bus.gain_db,
+                -60.0,
+                12.0,
+            );
+            checks.range(
+                format!("audio.buses[{i}].target_lufs"),
+                bus.target_lufs,
+                -36.0,
+                -6.0,
+            );
+        }
         checks.profile("encode.stream", &self.encode.stream);
         if let RecordingMode::Independent(profile) = &self.encode.recording_mode {
             checks.profile("encode.recording_mode.Independent", profile);

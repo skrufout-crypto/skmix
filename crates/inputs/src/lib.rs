@@ -43,6 +43,8 @@ pub mod mp4_loop;
 #[cfg(feature = "ffmpeg")]
 mod playback;
 #[cfg(feature = "ffmpeg")]
+pub use ffi::ffmpeg::DecodeSession;
+#[cfg(feature = "ffmpeg")]
 pub use h264_stream::H264StreamInput;
 #[cfg(feature = "ffmpeg")]
 pub use mp4_loop::Mp4LoopInput;

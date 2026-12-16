@@ -7,7 +7,7 @@ mod runtime;
 mod socket;
 
 pub(super) use avio::Avio;
-pub(crate) use runtime::SrtRuntime;
+pub use runtime::SrtRuntime;
 pub(crate) use socket::{Listener, SrtSocket};
 
 // Generated directly from the installed C SDK. C identifiers, the complete

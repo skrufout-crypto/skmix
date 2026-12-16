@@ -77,6 +77,7 @@ impl Options {
             .parse()
             .map_err(|_| "invalid index")?;
         let hdmi = HdmiOutputConfig {
+            audio_bus: skmix_core::AudioBusId::Master,
             enabled: matches!(mode, Mode::Display(_)),
             monitor_index,
             audio_device_name: args.next(),

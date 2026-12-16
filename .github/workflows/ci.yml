@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 
+# Each feature set links a separate workspace test binary. Ephemeral
+# runners do not reuse incremental caches or need native debug symbols.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
 jobs:
   quality:
     strategy:
@@ -37,6 +44,10 @@ jobs:
         run: cargo test --locked --release -p mixer --no-default-features --test color_quality --test cpu_switch --test cpu_alloc -- --include-ignored --nocapture --test-threads=1
       - name: Simulate both audio clock errors for 30 minutes
         run: cargo test --locked --release -p audio --no-default-features --lib pll_30min_virtual -- --ignored --nocapture
+      - name: Calibrate stereo and mono LUFS, gating and four-phase true peak
+        run: cargo test --locked --release -p audio --no-default-features --lib loudness::tests -- --nocapture
+      - name: Measure five PLLs and three metered buses with a counting allocator
+        run: cargo test --locked --release -p audio --no-default-features --test bus_zero_alloc -- --nocapture
       - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/ndi -- -D warnings
       - run: cargo test --locked --workspace --no-default-features --features inputs/ndi -- --nocapture
       - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/decklink -- -D warnings
@@ -73,7 +84,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libasound2-dev linux-libc-dev
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libasound2-dev linux-libc-dev libwayland-dev libxkbcommon-dev libx11-dev
       - name: Install pinned shared FFmpeg and libclang
         if: runner.os == 'Windows'
         shell: pwsh
@@ -126,9 +137,13 @@ jobs:
       - name: Validate HDMI viewport, WGSL and PCM without a display
         run: cargo clippy --locked --workspace --all-targets --no-default-features --features outputs/hdmi -- -D warnings
       - run: cargo test --locked --workspace --no-default-features --features outputs/hdmi -- --nocapture
+      - name: Test native multiview controls and forms without opening a display
+        run: cargo test --locked -p ui --features gui --tests -- --nocapture
       - run: cargo test --locked -p outputs --all-features --example sdi_bench -- --nocapture
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace --all-features -- --nocapture
+      - name: Verify the headless app and finalize a local recording
+        run: cargo test --locked -p app --all-features --test headless -- --nocapture
       - name: Exercise capture with a disposable Linux virtual camera
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         env:

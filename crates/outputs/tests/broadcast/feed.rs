@@ -31,7 +31,7 @@ impl Pools {
     pub fn new() -> Self {
         Self {
             program: ProgramPools::new(20),
-            audio: FramePool::new("program-pcm", 24, 800 * 8),
+            audio: FramePool::new("program-pcm", 96, 800 * 8),
             source: std::array::from_fn(|_| InputPools {
                 video: FramePool::new("input-video", 6, 1920 * 1080 * 4),
                 audio: FramePool::new("input-pcm", 32, 16384 * 8),

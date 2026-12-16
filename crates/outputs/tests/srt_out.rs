@@ -27,6 +27,7 @@ fn config(mode: SrtMode) -> SrtOutputConfig {
         .unwrap()
         .port();
     SrtOutputConfig {
+        audio_bus: skmix_core::AudioBusId::Master,
         enabled: true,
         mode,
         address: "127.0.0.1".into(),

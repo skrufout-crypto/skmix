@@ -135,11 +135,13 @@ mod mock {
 
     fn lifecycle(name: &str, target: SdiOutputTarget, same_port: SdiOutputTarget) {
         let cfg = SdiOutputConfig {
+            audio_bus: skmix_core::AudioBusId::Master,
             enabled: true,
             target,
         };
         let demand = mixer::UyvyDemand::default();
         let conflict = SdiOutputConfig {
+            audio_bus: skmix_core::AudioBusId::Master,
             enabled: true,
             target: same_port,
         };

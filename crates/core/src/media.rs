@@ -333,6 +333,8 @@ pub enum StreamKind {
 
 #[derive(Debug, Clone)]
 pub struct EncodedPacket {
+    /// Ignored on the shared H.264 stream.
+    pub audio_bus: crate::AudioBusId,
     pub kind: StreamKind,
     pub data: Arc<Vec<u8>>,
     pub pts: Pts90k,
@@ -653,6 +655,7 @@ mod tests {
             (StreamKind::AudioAac, Pts90k(0), 1920, false),
         ] {
             let packet = EncodedPacket {
+                audio_bus: crate::AudioBusId::Master,
                 kind,
                 data: Arc::new(vec![1, 2, 3]),
                 pts: Pts90k(0),

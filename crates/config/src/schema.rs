@@ -4,7 +4,7 @@ use std::{fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ChannelId, FrameRate, OutputId};
+use crate::{AudioBusId, AudioConfig, ChannelId, FrameRate, OutputId};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -153,15 +153,6 @@ pub enum InputSourceConfig {
         height: u32,
         fps: u32,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AudioConfig {
-    pub source: AudioSource,
-    pub gain_db: f32,
-    pub muted: bool,
-    pub aac_bitrate_kbps: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +333,8 @@ impl OutputsConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RtmpOutputConfig {
+    #[serde(default)]
+    pub audio_bus: AudioBusId,
     pub enabled: bool,
     pub name: String,
     pub url: String,
@@ -358,6 +351,8 @@ pub enum RecordingContainer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordingOutputConfig {
+    #[serde(default)]
+    pub audio_bus: AudioBusId,
     pub enabled: bool,
     pub output_dir: PathBuf,
     pub container: RecordingContainer,
@@ -368,6 +363,8 @@ pub struct RecordingOutputConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SrtOutputConfig {
+    #[serde(default)]
+    pub audio_bus: AudioBusId,
     pub enabled: bool,
     pub mode: SrtMode,
     pub address: String,
@@ -380,6 +377,8 @@ pub struct SrtOutputConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NdiOutputConfig {
+    #[serde(default)]
+    pub audio_bus: AudioBusId,
     pub enabled: bool,
     pub sender_name: String,
 }
@@ -387,6 +386,8 @@ pub struct NdiOutputConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SdiOutputConfig {
+    #[serde(default)]
+    pub audio_bus: AudioBusId,
     pub enabled: bool,
     pub target: SdiOutputTarget,
 }
@@ -413,6 +414,8 @@ pub enum SdiOutputTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HdmiOutputConfig {
+    #[serde(default)]
+    pub audio_bus: AudioBusId,
     pub enabled: bool,
     pub monitor_index: u32,
     pub audio_device_name: Option<String>,
@@ -447,12 +450,7 @@ impl AppConfig {
                     tone_hz: [440, 660, 880, 1000][id.index()],
                 },
             }),
-            audio: AudioConfig {
-                source: AudioSource::AudioFollowVideo,
-                gain_db: 0.0,
-                muted: false,
-                aac_bitrate_kbps: 256,
-            },
+            audio: AudioConfig::default(),
             encode: EncodeConfig {
                 latency_preset: LatencyPreset::MaxQuality,
                 stream: sports_profile(12_000),
@@ -487,6 +485,7 @@ fn sports_outputs() -> OutputsConfig {
             ("RTMP 2", "rtmps://localhost/live"),
         ]
         .map(|(name, url)| RtmpOutputConfig {
+            audio_bus: AudioBusId::Master,
             enabled: false,
             name: name.into(),
             url: url.into(),
@@ -494,6 +493,7 @@ fn sports_outputs() -> OutputsConfig {
             rw_timeout_ms: 5000,
         }),
         recording: RecordingOutputConfig {
+            audio_bus: AudioBusId::Master,
             enabled: false,
             output_dir: "recordings".into(),
             container: RecordingContainer::Mkv,
@@ -501,6 +501,7 @@ fn sports_outputs() -> OutputsConfig {
             min_free_space_mb: 500,
         },
         srt: SrtOutputConfig {
+            audio_bus: AudioBusId::Master,
             enabled: false,
             mode: SrtMode::Caller,
             address: "127.0.0.1".into(),
@@ -510,10 +511,12 @@ fn sports_outputs() -> OutputsConfig {
             stream_id: None,
         },
         ndi: NdiOutputConfig {
+            audio_bus: AudioBusId::Master,
             enabled: false,
             sender_name: "SKMIX".into(),
         },
         sdi: SdiOutputConfig {
+            audio_bus: AudioBusId::Master,
             enabled: false,
             target: SdiOutputTarget::DeckLink {
                 device_index: 0,
@@ -524,6 +527,7 @@ fn sports_outputs() -> OutputsConfig {
             },
         },
         hdmi: HdmiOutputConfig {
+            audio_bus: AudioBusId::Master,
             enabled: false,
             monitor_index: 0,
             audio_device_name: None,

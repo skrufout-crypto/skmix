@@ -14,7 +14,7 @@ use skmix_core::{
     ReconnectBackoff, VideoFormat, VideoFrame, VideoInput, BUFFER_ALIGNMENT, SIGNAL_LOSS_TIMEOUT,
 };
 
-pub use crate::ffi::ndi::NdiFinder;
+pub use crate::ffi::ndi::{NdiFinder, NdiLifecycle};
 use crate::{
     ffi::ndi::{Frame, NdiReceiver, Planes, Runtime},
     worker::{StopToken, Worker},

@@ -5,6 +5,7 @@ use skmix_config::AppConfig;
 fn shared_recording_keeps_late_b_frames_and_the_nearest_audio_boundary() {
     let mut tail = RecordBoundary::default();
     let packet = |kind, pts, dts, duration_90k| EncodedPacket {
+        audio_bus: skmix_core::AudioBusId::Master,
         kind,
         data: Arc::default(),
         pts: skmix_core::Pts90k(pts),
@@ -32,7 +33,10 @@ fn shared_recording_keeps_late_b_frames_and_the_nearest_audio_boundary() {
 fn expired_drain_revokes_routes_and_quarantines_the_worker() {
     let pipe = EncodePipeline::new(&AppConfig::default().encode, FrameRate::Fps60, 192).unwrap();
     let lane = &pipe.handle.lanes[0];
-    lane.outputs.write()[0] = Some(PacketQueue::new(8));
+    lane.outputs.write()[0] = Some(Destination {
+        token: 1,
+        queue: PacketQueue::new(8),
+    });
     let (release, gate) = bounded(1);
     let worker = Worker {
         config: CodecConfig {

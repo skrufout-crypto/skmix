@@ -1,6 +1,16 @@
 #![forbid(unsafe_code)]
 
-use std::{error::Error, io, path::PathBuf, process::ExitCode};
+use app::{AppController, Launch};
+use std::{
+    error::Error,
+    io,
+    path::PathBuf,
+    process::ExitCode,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use clap::{Parser, ValueEnum};
 use skmix_config::{
@@ -24,7 +34,7 @@ enum SportsRate {
 }
 
 #[derive(Parser)]
-#[command(version, about = "SKMIX session configuration and startup checks")]
+#[command(version, about = "SKMIX • native 1080p production switcher")]
 struct Cli {
     /// Load a TOML or JSON session, with .bak recovery. Defaults to built-in 1080p50.
     #[arg(long, group = "operation", value_name = "PATH")]
@@ -45,6 +55,26 @@ struct Cli {
     /// Start without the graphical interface.
     #[arg(long)]
     headless: bool,
+
+    /// Load the session and perform startup checks without opening devices.
+    #[arg(long)]
+    check_session: bool,
+
+    /// Stop after this many seconds on the project clock.
+    #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
+    seconds: Option<u64>,
+
+    /// Create a new numeric JSONL telemetry log.
+    #[arg(long, value_name = "PATH")]
+    metrics: Option<PathBuf>,
+
+    /// Force the software mixer for an unattended session.
+    #[arg(long, requires = "headless")]
+    cpu: bool,
+
+    #[cfg(feature = "lab")]
+    #[arg(long, value_enum, hide = true)]
+    rehearsal: Option<app::Scenario>,
 
     /// Override the global `RUST_LOG` level. Target-specific directives still apply.
     #[arg(long, value_parser = ["trace", "debug", "info", "warn", "error"])]
@@ -84,7 +114,7 @@ fn init_logging(cli: &Cli) -> AppResult<WorkerGuard> {
 }
 
 fn run(cli: &Cli) -> AppResult<()> {
-    debug!(
+    debug!(target:"app",
         headless = cli.headless,
         inputs = ?inputs::REQUESTED_FEATURES,
         outputs = ?outputs::REQUESTED_FEATURES,
@@ -107,7 +137,15 @@ fn run(cli: &Cli) -> AppResult<()> {
         return Ok(());
     }
 
-    let (config, used_backup) = if let Some(path) = &cli.config {
+    let session = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("skmix.toml"));
+    let (config, used_backup) = if cli.config.is_some()
+        || session.exists()
+        || session.with_extension("toml.bak").exists()
+    {
+        let path = &session;
         let loaded = load_with_fallback(path)?;
         (loaded.config, loaded.used_backup)
     } else {
@@ -115,14 +153,56 @@ fn run(cli: &Cli) -> AppResult<()> {
         config.validate().map_err(ConfigStorageError::Validation)?;
         (config, false)
     };
-    // At this stage no devices, outputs or GUI are started. Log only selected metadata.
-    info!(
+    info!(target:"app",
         schema_version = config.schema_version,
         fps = config.project.fps.fps_num(),
         headless = cli.headless,
         used_backup,
         "Session configuration loaded"
     );
+    if cli.check_session {
+        return Ok(());
+    }
+    if !cli.headless && !cfg!(feature = "gui") {
+        return Err("GUI feature unavailable. Build with --features gui or use --headless".into());
+    }
+    if used_backup || !session.exists() {
+        skmix_config::save_atomic(&session, &config)?;
+    }
+    let quit = Arc::new(AtomicBool::new(false));
+    let flag = quit.clone();
+    ctrlc::set_handler(move || flag.store(true, Ordering::Release))?;
+    let launch = Launch {
+        backend: if cli.cpu {
+            mixer::BackendChoice::Cpu
+        } else if cli.headless {
+            mixer::BackendChoice::Auto
+        } else {
+            mixer::BackendChoice::Gpu
+        },
+        session: Some(session),
+        metrics: cli.metrics.clone(),
+        seconds: cli.seconds,
+        quit,
+        graphical: !cli.headless,
+    };
+    #[cfg(feature = "gui")]
+    if !cli.headless {
+        app::run_gui(
+            config,
+            launch,
+            #[cfg(feature = "lab")]
+            cli.rehearsal,
+        )
+        .map_err(|_| "GUI or media session failed")?;
+        return Ok(());
+    }
+    let controller = AppController::start(config, launch).map_err(|_| {
+        "Cannot start media session. Check selected sources, outputs and build features."
+    })?;
+    controller
+        .wait()
+        .map_err(|_| "Media shutdown or buffer check failed")?;
     Ok(())
 }
 

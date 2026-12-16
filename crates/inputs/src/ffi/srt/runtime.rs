@@ -8,10 +8,14 @@ static REFERENCES: Mutex<usize> = Mutex::new(0);
 
 /// Acquire before starting a channel, release only after its worker has joined.
 /// The final release is synchronous so native code cannot outlive process exit.
-pub(crate) struct SrtRuntime(());
+pub struct SrtRuntime(());
 
 impl SrtRuntime {
-    pub(crate) fn acquire() -> Result<Self, MediaError> {
+    /// Retain the same process runtime for capture, playback and socket restarts.
+    ///
+    /// # Errors
+    /// Returns an error if native startup fails.
+    pub fn acquire() -> Result<Self, MediaError> {
         let mut references = REFERENCES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

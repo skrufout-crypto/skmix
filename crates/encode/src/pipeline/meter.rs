@@ -1,6 +1,6 @@
 //! Track codec work separately from queueing and lookahead latency.
-use super::{EncoderStats, Lane};
-use crate::{AudioEncoder, VideoEncoder};
+use super::{aac, EncoderStats, Lane};
+use crate::VideoEncoder;
 use skmix_config::VideoBackend;
 use skmix_core::{EncodedPacket, FrameRate, Pts90k};
 use std::{
@@ -61,7 +61,7 @@ pub(super) struct Meter {
     bytes: u64,
     measured: Instant,
     pending: VecDeque<(Pts90k, Instant, u64)>,
-    audio: VecDeque<EncodedPacket>,
+    audio: VecDeque<aac::Unit>,
     origin: Option<Pts90k>,
     last_dts: Option<Pts90k>,
     overloaded: bool,
@@ -70,14 +70,14 @@ impl Meter {
     pub fn new(
         backend: VideoBackend,
         video: &VideoEncoder,
-        audio: &AudioEncoder,
+        audio: &aac::Header,
         fps: FrameRate,
     ) -> Self {
         Self {
             stats: EncoderStats {
                 backend: Some(backend),
                 active: true,
-                aac: audio.name(),
+                aac: audio.name,
                 degraded: video.degraded(),
                 ..EncoderStats::default()
             },
@@ -86,7 +86,7 @@ impl Meter {
             delays: Histogram::new(100),
             window: Vec::with_capacity(fps.fps_num() as usize),
             pending: VecDeque::with_capacity(256),
-            audio: VecDeque::with_capacity(256),
+            audio: VecDeque::with_capacity(768),
             origin: None,
             last_dts: None,
             bytes: 0,
@@ -143,13 +143,13 @@ impl Meter {
     }
 
     fn drain_audio(&mut self, lane: &Lane, limit: Pts90k) {
-        while self.audio.front().is_some_and(|p| p.dts <= limit) {
+        while self.audio.front().is_some_and(|p| p.packet.dts <= limit) {
             if let Some(packet) = self.audio.pop_front() {
                 // Suppress AAC encoder priming and any audio that predates
                 // the first video presentation point of a recording.
-                if self.origin.is_some_and(|pts| packet.pts >= pts) {
+                if self.origin.is_some_and(|pts| packet.packet.pts >= pts) {
                     self.stats.audio_packets += 1;
-                    lane.emit(packet);
+                    lane.emit(&packet.packet, Some(packet.recipients));
                 }
             }
         }
@@ -177,11 +177,11 @@ impl Meter {
         }
         self.last_dts = Some(packet.dts);
         self.bytes += packet.data.len() as u64;
-        lane.emit(packet);
+        lane.emit(&std::sync::Arc::new(packet), None);
     }
 
-    pub fn audio(&mut self, lane: &Lane, packet: EncodedPacket) {
-        if self.audio.len() >= 256 {
+    pub fn audio(&mut self, lane: &Lane, packet: aac::Unit) {
+        if self.audio.len() >= 768 {
             self.audio.pop_front();
             lane.lost_a
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

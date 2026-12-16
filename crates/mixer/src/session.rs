@@ -23,6 +23,10 @@ use crate::{engine::Window, MixerEngine, ProgramFrame, RenderJob};
 pub trait MixerSink: Send {
     fn video(&mut self, frame: ProgramFrame);
     fn audio(&mut self, frame: AudioFrame);
+    /// Atomically delivered, in Master / A / B order. Legacy sinks receive Master.
+    fn audio_buses(&mut self, [master, _, _]: [AudioFrame; 3]) {
+        self.audio(master);
+    }
     /// Sampled immediately before submission. None preserves the configured
     /// format for a consumer that manages its own packing policy.
     fn wants_uyvy(&self) -> Option<bool> {
@@ -72,37 +76,14 @@ impl MixerSession {
     ) -> Result<Self, MediaError> {
         let fps = engine.fps();
         let receivers = std::array::from_fn(|i| inputs[i].audio.clone());
-        let (audio, source) = match &config.source {
-            AudioSource::ExternalCpal { device_name } => {
-                #[cfg(feature = "cpal")]
-                {
-                    let name = (!device_name.is_empty()).then(|| device_name.clone());
-                    (
-                        AudioEngine::start_with_cpal(fps, receivers, pool.clone(), name)?,
-                        AudioSourceSelect::ExternalCpal,
-                    )
-                }
-                #[cfg(not(feature = "cpal"))]
-                {
-                    let _ = device_name;
-                    return Err(MediaError::InvalidConfig(
-                        "external input requires mixer/cpal".into(),
-                    ));
-                }
-            }
-            source => {
-                let route = if let AudioSource::Channel(id) = source {
-                    AudioSourceSelect::Channel(ChannelId::new(*id)?)
-                } else {
-                    AudioSourceSelect::AudioFollowVideo
-                };
-                (AudioEngine::start(fps, receivers, pool.clone())?, route)
-            }
-        };
+        if !cfg!(feature = "cpal")
+            && (matches!(config.source, AudioSource::ExternalCpal { .. })
+                || config.inputs[4].sends().contains(&true))
+        {
+            return Err(MediaError::UnsupportedFormat);
+        }
+        let audio = AudioEngine::start_buses(fps, receivers, pool.clone(), config.clone())?;
         audio.command(ControlCommand::Cut(engine.program()))?;
-        audio.command(ControlCommand::SetAudioSource(source))?;
-        audio.command(ControlCommand::SetAudioGainDb(config.gain_db))?;
-        audio.command(ControlCommand::SetAudioMute(config.muted))?;
         let initial = TelemetrySnapshot::new(engine.program(), fps);
         for input in &inputs {
             input.video.set_consumer_rate(Some(fps));
@@ -130,12 +111,32 @@ impl MixerSession {
         self.audio.stats()
     }
 
+    /// Replace a warmed lane at a tick boundary. Pending GPU work already
+    /// references the previous texture contents and completes normally.
+    ///
+    /// # Errors
+    /// Returns backpressure or a disconnected audio worker before swapping video.
+    pub fn replace_input(&mut self, id: ChannelId, input: InputReceiver) -> Result<(), MediaError> {
+        self.audio.replace_input(id, input.audio.clone())?;
+        let i = id.index();
+        self.inputs[i].video.set_consumer_rate(None);
+        input.video.set_consumer_rate(Some(self.engine.fps()));
+        self.engine.reset_input(id);
+        self.inputs[i] = input;
+        Ok(())
+    }
+
     // Other workspace consumers can enable audio/cpal independently of mixer/cpal.
     fn check_source(command: &ControlCommand) -> Result<(), MediaError> {
         if !cfg!(feature = "cpal")
             && matches!(
                 command,
                 ControlCommand::SetAudioSource(AudioSourceSelect::ExternalCpal)
+                    | ControlCommand::SetInputBusSend(
+                        skmix_core::AudioInputId::ExternalCpal,
+                        _,
+                        true
+                    )
             )
         {
             return Err(MediaError::UnsupportedFormat);
@@ -150,12 +151,11 @@ impl MixerSession {
                 self.audio.command(ControlCommand::Cut(id))?;
                 self.engine.cut(id);
             }
-            ControlCommand::SetAudioGainDb(_)
-            | ControlCommand::SetAudioMute(_)
-            | ControlCommand::SetAudioSource(_) => self.audio.command(command)?,
-            ControlCommand::StartOutput(_)
+            ControlCommand::SetOutputAudioBus(_, _)
+            | ControlCommand::StartOutput(_)
             | ControlCommand::StopOutput(_)
             | ControlCommand::RequestEncoderKeyframe => return Err(MediaError::UnsupportedFormat),
+            _ => self.audio.command(command)?,
         }
         Ok(())
     }
@@ -171,9 +171,9 @@ impl MixerSession {
                 break;
             }
         }
-        for frame in self.audio.output().try_iter() {
-            self.delivered_audio = Some(frame.pts);
-            sink.audio(frame);
+        for frames in self.audio.buses().try_iter() {
+            self.delivered_audio = Some(frames[0].pts);
+            sink.audio_buses(frames);
         }
         Ok(())
     }
@@ -342,7 +342,8 @@ impl MixerThread {
         MixerSession::check_source(&command)?;
         if matches!(
             command,
-            ControlCommand::StartOutput(_)
+            ControlCommand::SetOutputAudioBus(_, _)
+                | ControlCommand::StartOutput(_)
                 | ControlCommand::StopOutput(_)
                 | ControlCommand::RequestEncoderKeyframe
         ) {
