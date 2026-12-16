@@ -223,6 +223,7 @@ fn run(cli: &Cli, quit: Arc<AtomicBool>) -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(any(windows, feature = "ffmpeg"))]
 fn locations(cli: Cli) -> AppResult<Cli> {
     #[cfg(feature = "ffmpeg")]
     if let Some(dir) = &cli.field_dir {
@@ -260,7 +261,9 @@ fn locations(cli: Cli) -> AppResult<Cli> {
 }
 
 fn main() -> ExitCode {
-    let cli = match locations(Cli::parse()) {
+    let cli = Cli::parse();
+    #[cfg(any(windows, feature = "ffmpeg"))]
+    let cli = match locations(cli) {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!("Cannot prepare session directory: {e}");

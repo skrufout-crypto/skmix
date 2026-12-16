@@ -36,11 +36,23 @@ function Assert-PlainFile {
         throw 'A regular file is required. Links are not collected.'
     }
 }
+# Use framework classes directly. Some Windows PowerShell installations
+# lack Get-FileHash and Compress-Archive even though .NET is present.
+function Get-ReportDigest([IO.Stream] $Stream) {
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($hasher.ComputeHash($Stream)).Replace('-', '').ToLowerInvariant() }
+    finally { $hasher.Dispose() }
+}
+function Get-ReportFileDigest([string] $File) {
+    $inputFile = [IO.File]::OpenRead($File)
+    try { return Get-ReportDigest $inputFile }
+    finally { $inputFile.Dispose() }
+}
 function Save-CheckedResults {
     param([string] $OutputDir)
     $manifest = Join-Path $OutputDir 'SHA256SUMS.txt'
     Assert-PlainFile $manifest
-    $digests = @{'SHA256SUMS.txt' = (Get-FileHash -LiteralPath $manifest).Hash}
+    $digests = @{'SHA256SUMS.txt' = (Get-ReportFileDigest $manifest)}
     $files = @($manifest)
     foreach ($line in [IO.File]::ReadAllLines($manifest, $strictUtf8)) {
         if ($line -cnotmatch '^([0-9a-f]{64})  ([a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}\.(?:csv|txt|svg|log|jsonl))$') {
@@ -51,7 +63,7 @@ function Save-CheckedResults {
         if ($digests.ContainsKey($name) -or $name.Contains('..')) { throw 'Duplicate or invalid report name.' }
         $path = Join-Path $OutputDir $name
         Assert-PlainFile $path
-        if ((Get-FileHash -LiteralPath $path).Hash -ne $digest) { throw 'Result checksum mismatch.' }
+        if ((Get-ReportFileDigest $path) -ne $digest) { throw 'Result checksum mismatch.' }
         if (-not (Test-ShareableLog $path)) { throw 'Unsafe text or URL in results. Nothing archived.' }
         $files += $path
         $digests[$name] = $digest
@@ -60,15 +72,21 @@ function Save-CheckedResults {
     $zip = "$OutputDir.zip"
     $pending = "$OutputDir.pending.zip"
     if ([IO.File]::Exists($zip) -or [IO.File]::Exists($pending)) { throw 'Archive path collision.' }
-    Compress-Archive -LiteralPath $files -DestinationPath $pending
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $writer = [IO.Compression.ZipFile]::Open($pending, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($file in $files) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($writer, $file, [IO.Path]::GetFileName($file))
+        }
+    } finally { $writer.Dispose() }
     $reader = [IO.Compression.ZipFile]::OpenRead($pending)
     try {
         foreach ($entry in $reader.Entries) {
             $name = $entry.FullName
             if (-not $digests.ContainsKey($name)) { throw 'Unexpected archive entry.' }
             $stream = $entry.Open()
-            try { $actual = (Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash }
+            try { $actual = (Get-ReportDigest $stream) }
             finally { $stream.Dispose() }
             if ($actual -ne $digests[$name]) { throw 'Checksum mismatch inside the ZIP.' }
             $digests.Remove($name)
@@ -77,7 +95,7 @@ function Save-CheckedResults {
     } finally { $reader.Dispose() }
     [IO.File]::Move($pending, $zip)
     Write-Output "Validated archive: $zip"
-    Write-Output "SHA-256: $((Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant())"
+    Write-Output "SHA-256: $((Get-ReportFileDigest $zip))"
 }
 $previousPath = $env:PATH
 $base = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ResultsRoot)

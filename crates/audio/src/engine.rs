@@ -178,14 +178,18 @@ impl AudioEngine {
                             if let Some(reader) = &mut reader {
                                 reader.drain(&mut processor.lanes[4]);
                             }
+                            // A receiver may call stats() as soon as it sees the new frame.
+                            // Lock only across the nonblocking send and snapshot update, never
+                            // while mixing. Readers then see the corresponding tick or a newer one.
+                            let mut published;
                             let sent = if multibus {
-                                processor
-                                    .render_buses(tick, active)
-                                    .map(|audio| buses_tx.try_send(audio).is_ok())
+                                let audio = processor.render_buses(tick, active);
+                                published = snapshot.lock();
+                                audio.map(|a| buses_tx.try_send(a).is_ok())
                             } else {
-                                processor
-                                    .render(tick, active)
-                                    .map(|audio| output_tx.try_send(audio).is_ok())
+                                let audio = processor.render(tick, active);
+                                published = snapshot.lock();
+                                audio.map(|a| output_tx.try_send(a).is_ok())
                             };
                             match sent {
                                 Ok(true) => {}
@@ -196,7 +200,7 @@ impl AudioEngine {
                             }
                             processor.stats.process_ns =
                                 u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                            *snapshot.lock() = processor.stats();
+                            *published = processor.stats();
                         }
                     }
                 }

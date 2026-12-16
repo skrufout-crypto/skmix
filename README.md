@@ -22,7 +22,7 @@ SKMIX — Rust-проект для спортивных трансляций с 
 
 | ОС | Команда короткой проверки | Куда попадает результат |
 |---|---|---|
-| Windows 11 x64 | `powershell -NoProfile -File .\run_field_test.ps1 quick` | `%LOCALAPPDATA%\SKMIX\FieldTests` |
+| Windows 11 x64 | `powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\run_field_test.ps1 quick` | `%LOCALAPPDATA%\SKMIX\FieldTests` |
 | Linux x64 | `bash ./run_field_test.sh quick` | `${XDG_STATE_HOME:-$HOME/.local/state}/skmix/field-tests` |
 
 Профили `quick`, `weak`, `hardware` работают 5 минут, `soak8h` — 8 часов. По умолчанию `hardware` оставляет все разъёмы свободными. Для испытания выберите один свободный источник в копии шаблона. Передавайте только архив проверенных отчётов. Записи, исходные логи, сессии, ключи и дампы остаются на стенде.

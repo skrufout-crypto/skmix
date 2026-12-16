@@ -14,7 +14,7 @@
 
 ## Четыре автономных сценария
 
-В Windows из каталога распаковки выполните `powershell -NoProfile -File .\run_field_test.ps1 quick`. В Linux используйте `bash ./run_field_test.sh quick`. Вместо `quick` подставьте имя нужной проверки. Второй аргумент задаёт родительский каталог для записи и отчётов. Например, `powershell -NoProfile -File .\run_field_test.ps1 weak D:\SKMIX-Tests`. Скрипт создаёт новый каталог. Используйте локальный диск с запасом места.
+В Windows из каталога распаковки выполните `powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\run_field_test.ps1 quick`. В Linux используйте `bash ./run_field_test.sh quick`. Вместо `quick` подставьте имя нужной проверки. Второй аргумент задаёт родительский каталог для записи и отчётов. Например, `powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\run_field_test.ps1 weak D:\SKMIX-Tests`. Скрипт создаёт новый каталог. Используйте локальный диск с запасом места.
 
 | Профиль | Нагрузка | Признак успешной проверки |
 |---|---|---|
