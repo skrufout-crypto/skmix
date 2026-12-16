@@ -220,6 +220,7 @@ impl Surface {
         }
     }
 
+    #[allow(clippy::cast_precision_loss)]
     pub fn draw(
         &mut self,
         window: &Window,
@@ -227,15 +228,32 @@ impl Surface {
         console: &mut Console,
         frame: &Frame,
         gpu: &GpuViews,
+        dragging: bool,
     ) -> Result<bool, String> {
-        let size = window.inner_size();
+        let physical = window.inner_size();
+        if physical.width == 0 || physical.height == 0 {
+            return Ok(false);
+        }
+        // A live DXGI swapchain stretches its current buffer to the HWND.
+        // Keep rendering on that canvas at full cadence. On Lost or Outdated
+        // acquire marks the surface dirty, forcing a rebuild at the new size.
+        let size = canvas(
+            physical,
+            PhysicalSize::new(self.config.width, self.config.height),
+            dragging,
+            self.dirty,
+        );
         let Some(target) = self.acquire(size)? else {
             return Ok(false);
         };
         self.refresh(gpu);
         let ctx = state.egui_ctx().clone();
         scale(&ctx, size, window.scale_factor());
-        let raw = state.take_egui_input(window);
+        let mut raw = state.take_egui_input(window);
+        if size != physical {
+            let points = egui::vec2(size.width as f32, size.height as f32) / ctx.pixels_per_point();
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points));
+        }
         let full = ctx.run(raw, |ctx| console.draw(ctx, frame));
         state.handle_platform_output(window, full.platform_output);
         for (id, delta) in &full.textures_delta.set {
@@ -296,5 +314,36 @@ pub(super) fn scale(ctx: &Context, size: PhysicalSize<u32>, native_scale: f64) {
     let zoom = pixels / native_scale as f32;
     if (ctx.zoom_factor() - zoom).abs() > 0.001 {
         ctx.set_zoom_factor(zoom);
+    }
+}
+
+fn canvas(
+    physical: PhysicalSize<u32>,
+    configured: PhysicalSize<u32>,
+    dragging: bool,
+    dirty: bool,
+) -> PhysicalSize<u32> {
+    if dragging && !dirty && configured.width > 0 && configured.height > 0 {
+        configured
+    } else {
+        physical
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drag_keeps_presenting_until_settled_or_invalidated() {
+        let old = PhysicalSize::new(1680, 940);
+        for width in 960..1679 {
+            let requested = PhysicalSize::new(width, 720);
+            assert_eq!(canvas(requested, old, true, false), old);
+            assert_eq!(canvas(requested, old, true, true), requested);
+            assert_eq!(canvas(requested, old, false, false), requested);
+            assert_eq!(
+                canvas(requested, PhysicalSize::new(0, 0), true, false),
+                requested
+            );
+        }
     }
 }

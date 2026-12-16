@@ -1,6 +1,8 @@
 //! Both surfaces are owned by this single winit event loop. Device and
 //! network work is delegated to the controller via nonblocking commands.
 
+#[cfg(windows)]
+mod repaint;
 mod surface;
 pub(crate) use surface::Viewport;
 
@@ -15,7 +17,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
     event::WindowEvent,
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     window::{Window, WindowId},
 };
 
@@ -23,6 +25,12 @@ use crate::{console::Console, Action, Frame, Host, Script};
 use surface::Surface;
 
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+enum Wake {
+    Hdmi,
+    #[cfg(windows)]
+    Repaint,
+}
 
 /// Run on the main OS thread. The caller retains responsibility for
 /// shutting down the controller on either success or failure.
@@ -43,7 +51,10 @@ pub fn run(config: AppConfig, host: impl Host + 'static) -> Result<(), String> {
         hdmi: None,
         hdmi_error: false,
         error: None,
+        #[cfg(not(windows))]
         deadline: now,
+        #[cfg(windows)]
+        repaint: repaint::Clock::start(events.create_proxy())?,
         sample: now,
         sample_count: 0,
     };
@@ -121,15 +132,14 @@ impl MainWindow {
         let Some(gpu) = frame.gpu.as_ref() else {
             return Ok(false);
         };
-        // Do not call Surface::configure for every native resize message.
-        // The final physical size wins once the drag has settled.
-        if self
+        // Keep presenting video during border drags. Only delay swapchain
+        // recreation; each resize must not reset a timer that inhibits painting.
+        let dragging = self
             .resize_at
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(45))
-        {
-            return Ok(false);
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(90));
+        if !dragging {
+            self.resize_at = None;
         }
-        self.resize_at = None;
         if self.surface.as_ref().is_none_or(|s| !s.compatible(gpu)) {
             self.surface = Some(Surface::new(self.window.clone(), gpu)?);
             console.adapter_name = gpu.adapter.get_info().name;
@@ -143,6 +153,7 @@ impl MainWindow {
             console,
             frame,
             gpu,
+            dragging,
         )
     }
 
@@ -168,14 +179,17 @@ impl MainWindow {
 
 struct Application<H> {
     host: H,
-    proxy: EventLoopProxy<()>,
+    proxy: EventLoopProxy<Wake>,
     frame: Frame,
     console: Console,
     main: Option<MainWindow>,
     hdmi: Option<(GpuHdmiOutput, HdmiOutputConfig)>,
     hdmi_error: bool,
     error: Option<String>,
+    #[cfg(not(windows))]
     deadline: Instant,
+    #[cfg(windows)]
+    repaint: repaint::Clock,
     sample: Instant,
     sample_count: u32,
 }
@@ -224,7 +238,7 @@ impl<H: Host> Application<H> {
         let create =
             hdmi_out::create_window(events, cfg, HdmiMode::Borderless).and_then(|window| {
                 GpuHdmiOutput::new(window, gpu, cfg, move || {
-                    let _ = proxy.send_event(());
+                    let _ = proxy.send_event(Wake::Hdmi);
                 })
             });
         if let Ok(output) = create {
@@ -326,7 +340,7 @@ impl<H: Host> Application<H> {
     }
 }
 
-impl<H: Host> ApplicationHandler<()> for Application<H> {
+impl<H: Host> ApplicationHandler<Wake> for Application<H> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.main.is_none() {
             self.console.monitors = hdmi_out::monitors(events);
@@ -347,7 +361,15 @@ impl<H: Host> ApplicationHandler<()> for Application<H> {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
+    fn user_event(&mut self, events: &ActiveEventLoop, wake: Wake) {
+        #[cfg(not(windows))]
+        let _ = (events, wake);
+        #[cfg(windows)]
+        if matches!(wake, Wake::Repaint) {
+            self.repaint.received();
+            self.tick(events, Instant::now());
+            return;
+        }
         if self
             .hdmi
             .as_mut()
@@ -379,7 +401,13 @@ impl<H: Host> ApplicationHandler<()> for Application<H> {
         let _ = main.state.on_window_event(&main.window, &event);
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => events.exit(),
-            WindowEvent::Resized(_) => main.resize_at = Some(Instant::now()),
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    main.resize_at = Some(Instant::now());
+                    #[cfg(not(windows))]
+                    main.window.request_redraw();
+                }
+            }
             WindowEvent::RedrawRequested if !self.frame.gui_minimized => {
                 match main.draw(&mut self.console, &self.frame) {
                     Ok(true) => {
@@ -398,6 +426,7 @@ impl<H: Host> ApplicationHandler<()> for Application<H> {
         }
     }
 
+    #[cfg(not(windows))]
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let now = Instant::now();
         if now >= self.deadline {
@@ -407,6 +436,6 @@ impl<H: Host> ApplicationHandler<()> for Application<H> {
             }
             self.tick(events, now);
         }
-        events.set_control_flow(ControlFlow::WaitUntil(self.deadline));
+        events.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(self.deadline));
     }
 }
