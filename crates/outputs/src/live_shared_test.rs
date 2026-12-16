@@ -80,8 +80,13 @@ fn shared_uyvy_survives_ndi_stop_and_releases_last_consumer() {
         if sequence < 11 {
             wait_for(|| control.sdi().frames == sequence + 1);
         }
+        // Both workers retain a lease on the same frame. The synthetic
+        // producer runs without a media clock, so pace it against both
+        // consumers before it can exhaust the four-slot pool.
+        if sequence < 5 {
+            wait_for(|| control.ndi().frames == sequence + 1);
+        }
         if sequence == 4 {
-            wait_for(|| control.ndi().frames == 5);
             control.stop_output(OutputId::Ndi).unwrap();
             assert_eq!(demand.count(), 1);
         }
