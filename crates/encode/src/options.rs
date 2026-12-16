@@ -115,6 +115,9 @@ fn nvenc(p: &VideoEncodeProfile, compatible: bool) -> Result<Options, MediaError
         args.push(("qp", qp));
     }
     if !compatible {
+        if p.rate_control == Cbr {
+            args.push(("cbr_padding", "1".into()));
+        }
         args.push((
             "multipass",
             if p.multipass { "fullres" } else { "disabled" }.into(),
@@ -126,6 +129,7 @@ fn nvenc(p: &VideoEncodeProfile, compatible: bool) -> Result<Options, MediaError
             args.push(("b_ref_mode", "middle".into()));
         }
         if p.bframes == 0 && p.lookahead_frames == 0 {
+            args.push(("tune", "ull".into()));
             args.push(("zerolatency", "1".into()));
             args.push(("delay", "0".into()));
         }

@@ -20,6 +20,17 @@ use skmix_core::{
 
 use crate::{ffi::ffmpeg::Muxer, recorder::RecorderOutput};
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SrtSample {
+    pub rtt_ms: f64,
+    pub loss_pct: f64,
+    pub mbps: f64,
+    pub sent: i64,
+    pub lost: i32,
+    pub retransmitted: i32,
+    pub dropped: i32,
+}
+
 /// Only counters, a local recording path and redacted errors leave the worker.
 #[derive(Debug, Clone)]
 pub struct OutputStats {
@@ -40,6 +51,11 @@ pub struct OutputStats {
     pub loss_pct: f64,
     pub mbps: f64,
     pub first_idr: bool,
+    /// Last valid libsrt sample. Socket counters reset on each reconnect.
+    pub srt_sent: i64,
+    pub srt_loss_reports: i32,
+    pub srt_retransmitted: i32,
+    pub srt_late_drops: i32,
 }
 
 impl Default for OutputStats {
@@ -62,11 +78,25 @@ impl Default for OutputStats {
             loss_pct: 0.0,
             mbps: 0.0,
             first_idr: false,
+            srt_sent: 0,
+            srt_loss_reports: 0,
+            srt_retransmitted: 0,
+            srt_late_drops: 0,
         }
     }
 }
 
 impl OutputStats {
+    fn apply_srt(&mut self, s: SrtSample) {
+        self.rtt_ms = s.rtt_ms;
+        self.loss_pct = s.loss_pct;
+        self.mbps = s.mbps;
+        self.srt_sent = s.sent;
+        self.srt_loss_reports = s.lost;
+        self.srt_retransmitted = s.retransmitted;
+        self.srt_late_drops = s.dropped;
+    }
+
     // A worker can return from blocked I/O after the controller's deadline.
     // A late packet or successful teardown must not erase the timeout.
     fn set_status(&mut self, status: OutputStatus) {
@@ -220,13 +250,13 @@ impl Connection {
         let kbps = self.payload.saturating_mul(8) / ms;
         self.payload = 0;
         self.measured = Instant::now();
-        let (rtt, loss, mbps) = self.mux.srt_stats();
+        let sample = self.mux.srt_stats();
         {
             let mut stats = link.stats.lock();
             stats.bitrate_kbps = kbps;
-            stats.rtt_ms = rtt;
-            stats.loss_pct = loss;
-            stats.mbps = mbps;
+            if let Some(s) = sample {
+                stats.apply_srt(s);
+            }
         }
         if let Some(file) = &mut self.file {
             let ready = file.can_continue()?;
@@ -335,6 +365,9 @@ impl Shared {
                     }
                     if after_open != before_open || self.stats.lock().reconnects > 0 {
                         self.discard();
+                    }
+                    if self.id == OutputId::Srt {
+                        self.stats.lock().apply_srt(SrtSample::default());
                     }
                     self.force_idr.store(true, Ordering::Release);
                     let writing = conn.run(self, &mut backoff, after_open);
@@ -547,6 +580,42 @@ mod tests {
     use super::*;
     use skmix_config::AppConfig;
     use skmix_core::{FrameRate, Pts90k};
+
+    #[test]
+    fn srt_counters_are_socket_totals_not_additive_intervals() {
+        let mut stats = OutputStats {
+            packets: 15,
+            ..OutputStats::default()
+        };
+        for n in [10_i32, 20, 20] {
+            stats.apply_srt(SrtSample {
+                sent: i64::from(n * 10),
+                lost: n,
+                retransmitted: n + 2,
+                dropped: 1,
+                ..SrtSample::default()
+            });
+        }
+        assert_eq!(
+            (
+                stats.srt_sent,
+                stats.srt_loss_reports,
+                stats.srt_retransmitted,
+                stats.srt_late_drops
+            ),
+            (200, 20, 22, 1)
+        );
+        stats.apply_srt(SrtSample::default());
+        assert_eq!(
+            (
+                stats.srt_sent,
+                stats.srt_retransmitted,
+                stats.srt_late_drops
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(stats.packets, 15);
+    }
 
     fn setup() -> CodecConfig {
         CodecConfig {

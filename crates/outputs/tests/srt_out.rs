@@ -127,6 +127,11 @@ fn start_peer(cfg: &SrtOutputConfig) -> (SrtInput, InputReceiver, InputPools) {
 
 fn pump(cfg: &SrtOutputConfig, ts: &[u8], cancel: &Arc<AtomicBool>) {
     let mut socket = SrtOutput::connect(cfg, cancel).unwrap();
+    // A publisher joining mid-GOP can wait for the next IDR before sending
+    // any TS. The receiver's 400 ms steady-state timeout must not apply here.
+    if cfg.mode == SrtMode::Caller {
+        thread::sleep(Duration::from_millis(650));
+    }
     let start = Instant::now();
     for (i, chunk) in ts.chunks(1316).enumerate() {
         let target = Duration::from_secs(4) * u32::try_from(i).unwrap()

@@ -1,0 +1,134 @@
+name: Portable builds
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      FEATURES: gui,gpl-codecs,capture,ndi,srt
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install distribution packages without hardware SDKs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libasound2-dev linux-libc-dev libwayland-dev libxkbcommon-dev libx11-dev libsrt-openssl-dev libssl-dev
+      - name: Install pinned shared FFmpeg and libclang
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $build = 'ffmpeg-8.0.1-full_build-shared'
+          $archive = "$env:RUNNER_TEMP\$build.zip"
+          curl.exe -fsSL --retry 3 "https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/$build.zip" -o $archive
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg download failed' }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'e4a40b46e3a3f3e5f2ed28352bd1fd6c733ae3808a8743682ef7f0d4e20c7d51') { throw 'Unexpected FFmpeg digest' }
+          7z x $archive "-o$env:RUNNER_TEMP" -y -bso0
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg extraction failed' }
+          # Keep the C parser and the compiler's intrinsic headers in sync.
+          $llvm = Split-Path -Parent (Get-Command clang.exe).Source
+          if (!(Test-Path "$llvm\libclang.dll")) { throw 'Matching libclang is missing' }
+          clang.exe --version
+          "FFMPEG_DIR=$env:RUNNER_TEMP\$build" >> $env:GITHUB_ENV
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          "$env:RUNNER_TEMP\$build\bin" >> $env:GITHUB_PATH
+      - name: Extract the pinned Haivision SRT SDK for MSVC x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = "$env:RUNNER_TEMP\libsrt-1.5.7.exe"
+          curl.exe -fsSL --retry 3 "https://github.com/Haivision/srt/releases/download/v1.5.7/libsrt-1.5.7.exe" -o $archive
+          if ($LASTEXITCODE -ne 0) { throw 'SRT download failed' }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'ce71c6635794b93a011410775358ed1f18276fbf51024339597400f04bec0f7e') { throw 'Unexpected SRT digest' }
+          7z x $archive "-o$env:RUNNER_TEMP\srt" 'include\*' 'lib\Release-x64\*' 'libsrt.props' 'LICENSE.txt' -r -y -bso0
+          if ($LASTEXITCODE -ne 0) { throw 'SRT extraction failed' }
+          "SRT_DIR=$env:RUNNER_TEMP\srt" >> $env:GITHUB_ENV
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      # The offline notice generator reads metadata for the whole workspace.
+      - run: cargo fetch --locked --target x86_64-pc-windows-msvc
+        if: runner.os == 'Windows'
+      - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+        if: runner.os == 'Linux'
+      - run: cargo build --locked --release -p app --features ${{ env.FEATURES }}
+      - name: Verify the Windows archive and publish its checksum only
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\packaging\windows\bundle.ps1 -Destination artifacts/packages -Features $env:FEATURES
+          $zip = "artifacts/packages/skmix-portable-win64.zip"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content "$zip.sha256") -cne "$hash  skmix-portable-win64.zip") { throw 'Archive hash mismatch' }
+          $dir = "$env:RUNNER_TEMP\SKMIX Windows field"
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          Push-Location -LiteralPath $dir
+          try {
+            foreach ($line in Get-Content SHA256SUMS.txt) {
+              $digest, $name = $line -split '  ', 2
+              if ((Get-FileHash -LiteralPath $name).Hash -ne $digest) { throw "Digest mismatch for $name" }
+            }
+            $env:PATH = "$dir;$env:SystemRoot\System32;$env:SystemRoot"
+            & .\skmix.exe --check-session --config .\profiles\01_quick_smoke.toml
+            if ($LASTEXITCODE) { throw 'Failed to load the portable profile.' }
+            Copy-Item configs\default_sports_1080p50.toml check.toml
+            & .\skmix.exe --config check.toml --headless --cpu --seconds 2
+            if ($LASTEXITCODE) { throw 'Failed to start the portable mixer.' }
+          } finally { Pop-Location }
+          Get-Content "$zip.sha256" >> $env:GITHUB_STEP_SUMMARY
+      - name: Build and verify the Linux archive from distribution packages
+        if: runner.os == 'Linux'
+        run: |
+          bash packaging/linux/bundle.sh target/release/skmix artifacts/packages "$FEATURES"
+          cd artifacts/packages
+          sha256sum --check skmix-portable-linux64.tar.gz.sha256
+          cat skmix-portable-linux64.tar.gz.sha256 >> "$GITHUB_STEP_SUMMARY"
+          dest="$RUNNER_TEMP/SKMIX Linux field"
+          mkdir "$dest"
+          tar -xzf skmix-portable-linux64.tar.gz -C "$dest"
+          cd "$dest"
+          sha256sum --check --quiet SHA256SUMS.txt
+          ./skmix --check-session --config profiles/01_quick_smoke.toml
+          ./ffprobe -v error -show_entries stream=codec_name media/loop.mp4
+          bash -n run_field_test.sh
+          cp configs/default_sports_1080p50.toml check.toml
+          ./skmix --config check.toml --headless --cpu --seconds 2
+      # Only ciphertext and its external checksum may leave this runner.
+      # Repository variable = public X.509 certificate. Keep the private key offline.
+      - name: Encrypt the internal Linux archive for the build owner
+        if: runner.os == 'Linux' && vars.SKMIX_LINUX_RECIPIENT != ''
+        env:
+          RECIPIENT: ${{ vars.SKMIX_LINUX_RECIPIENT }}
+        run: |
+          cd artifacts/packages
+          printf '%s\n' "$RECIPIENT" > "$RUNNER_TEMP/recipient.crt"
+          openssl x509 -in "$RUNNER_TEMP/recipient.crt" -noout -checkend 0
+          openssl cms -encrypt -binary -outform DER -aes-256-cbc -stream \
+            -in skmix-portable-linux64.tar.gz -out skmix-portable-linux64.tar.gz.cms \
+            "$RUNNER_TEMP/recipient.crt"
+      - name: Retain the encrypted Linux archive for one day
+        if: runner.os == 'Linux' && vars.SKMIX_LINUX_RECIPIENT != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: skmix-linux64-${{ github.sha }}
+          path: |
+            artifacts/packages/skmix-portable-linux64.tar.gz.cms
+            artifacts/packages/skmix-portable-linux64.tar.gz.sha256
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error

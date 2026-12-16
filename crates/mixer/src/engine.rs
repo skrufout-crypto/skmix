@@ -400,6 +400,50 @@ impl MixerEngine {
         self.render_for(tick, inputs, true)
     }
 
+    // Touch all transfer pages, actual source layouts and shaders before creating
+    // the master grid. No packets or audio frames are sent to consumers here.
+    pub(super) fn prime(
+        &mut self,
+        inputs: &[InputReceiver; 4],
+        nv12: bool,
+    ) -> Result<(), MediaError> {
+        let start = Instant::now();
+        for index in 0..6 {
+            let time = Instant::now();
+            let tick = ClockTick {
+                frame_index: index,
+                pts: Pts90k(0),
+                scheduled_instant: time,
+                target_instant: time,
+                actual_instant: time,
+                lateness_us: 0,
+                missed_ticks: 0,
+            };
+            self.render_for(tick, inputs, nv12)?
+                .ok_or(MediaError::QueueFull)?;
+            while self.pending != 0 {
+                drop(self.poll()?);
+                if start.elapsed() > Duration::from_secs(8) {
+                    return Err(MediaError::Fatal("mixer initialization timed out".into()));
+                }
+                if self.pending != 0 {
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            }
+            if index < 5 {
+                std::thread::sleep(Duration::from_nanos(self.fps.frame_duration_ns()));
+            }
+        }
+        let slates = self.metrics.slates;
+        self.metrics = MixerMetrics {
+            slates,
+            ..MixerMetrics::default()
+        };
+        self.gpu_time = Window::new();
+        self.last_job = None;
+        Ok(())
+    }
+
     pub(super) fn render_for(
         &mut self,
         tick: ClockTick,

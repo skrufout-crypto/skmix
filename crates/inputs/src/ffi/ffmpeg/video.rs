@@ -44,14 +44,13 @@ fn range(frame: Range, stream: Range, jpeg: bool) -> ColorRange {
 pub(super) fn convert(
     codec: &Codec,
     frame: &Frame,
-    staging: &mut Frame,
+    staging: &mut codec::Download,
     pool: &FramePool,
     pts: Pts90k,
     sequence: u64,
 ) -> Result<VideoFrame, MediaError> {
     let image = if codec::hardware(frame) {
-        codec::download(frame, staging)?;
-        staging.data()
+        staging.copy(frame)?
     } else {
         frame.data()
     };

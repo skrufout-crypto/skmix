@@ -5,10 +5,12 @@
 
 mod channels;
 mod controller;
+pub mod logging;
 mod monitor;
 mod program;
 #[cfg(feature = "lab")]
 mod rehearsal;
+mod resources;
 #[cfg(feature = "gui")]
 mod window;
 

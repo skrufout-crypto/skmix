@@ -215,7 +215,7 @@ impl Session {
         if OutputId::ALL.iter().any(|id| cfg.outputs.enabled(*id)) {
             return Err(MediaError::UnsupportedFormat);
         }
-        let mut monitor = Monitor::open(options.metrics.as_deref())?;
+        let monitor = Monitor::open(options.metrics.as_deref())?;
         let (mut channels, receivers) = Channels::open(&cfg)?;
         #[cfg(feature = "ffmpeg")]
         let (mut broadcast, sink) = outputs::live::Broadcast::new(&cfg)?;
@@ -263,7 +263,7 @@ impl Session {
             #[cfg(feature = "gui")]
             views: program.views.clone(),
         };
-        monitor.start(&cfg, options.graphical);
+
         Ok((
             Self {
                 program,
@@ -288,6 +288,9 @@ impl Session {
     fn run(&mut self, rx: &Receiver<Request>) -> Result<Shutdown, MediaError> {
         let fps = u64::from(self.launched.fps.fps_num());
         let target = self.options.seconds.map(|s| s.saturating_mul(fps));
+        let mut execution = skmix_platform::Execution::default();
+        let startup = Instant::now();
+        let mut started = false;
         while !self.options.quit.load(Ordering::Acquire) && !self.program.finished() {
             if let Ok(req) = rx.recv_timeout(Duration::from_millis(6)) {
                 self.accept(req);
@@ -295,8 +298,29 @@ impl Session {
             for req in rx.try_iter().take(16) {
                 self.accept(req);
             }
+            if !started {
+                let ready = !self.options.graphical || self.state.lock().window.frames >= 12;
+                // A minimized or occluded window cannot hold the media clock indefinitely.
+                if !ready && startup.elapsed() < Duration::from_secs(3) {
+                    continue;
+                }
+                if !ready {
+                    tracing::warn!("Window preroll timed out");
+                }
+                self.monitor.start(&self.cfg, self.options.graphical);
+                started = self.program.start_clock();
+            }
             let ticks = self.publish(false);
+            execution.set_live(self.state.lock().snapshot.outputs.iter().any(|(s, _)| {
+                matches!(
+                    s,
+                    OutputStatus::Starting
+                        | OutputStatus::Running
+                        | OutputStatus::Reconnecting { .. }
+                )
+            }));
             if target.is_some_and(|t| ticks >= t) {
+                self.monitor.last_sample();
                 break;
             }
             if self.save_at.is_some_and(|t| t <= Instant::now()) {
@@ -326,7 +350,7 @@ impl Session {
         if self.save_at.is_some() && !self.persist() {
             result = result.and(Err(MediaError::Fatal("session save failed".into())));
         }
-        self.monitor.end(summary);
+        result = result.and(self.monitor.end(summary));
         #[cfg(feature = "gui")]
         if let Some(worker) = self.discovery.take() {
             let _ = worker.join();
@@ -374,7 +398,13 @@ impl Session {
             self.headless_error |= output_failure(&self.cfg, &next, service_failed);
         }
         let ticks = next.clock.ticks;
-        self.monitor.sample(&next, win, depth, final_sample);
+        self.monitor.sample(
+            &next,
+            win,
+            depth,
+            final_sample,
+            self.channels.pools.counts(),
+        );
         let mut state = self.state.lock();
         state.snapshot = next;
         state.depth = depth;

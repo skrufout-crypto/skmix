@@ -416,11 +416,11 @@ impl Muxer {
         }
     }
 
-    pub(crate) fn srt_stats(&mut self) -> (f64, f64, f64) {
+    pub(crate) fn srt_stats(&mut self) -> Option<crate::worker::SrtSample> {
         match self.custom.as_mut().map(Avio::sink) {
             #[cfg(feature = "srt")]
-            Some(Sink::Srt(socket)) => socket.stats(),
-            None | Some(Sink::File(_)) => (0.0, 0.0, 0.0),
+            Some(Sink::Srt(socket)) => socket.sample(),
+            None | Some(Sink::File(_)) => None,
         }
     }
 

@@ -269,17 +269,63 @@ pub(super) fn hardware(frame: &Frame) -> bool {
     frame.data().format == GPU.1 as i32
 }
 
-pub(super) fn download(source: &Frame, output: &mut Frame) -> Result<(), MediaError> {
-    // SAFETY: The input holds a decoded GPU surface. output is a distinct,
-    // exclusively owned AVFrame. FFmpeg allocates and owns the staging buffer.
-    let rc = unsafe {
-        av::av_frame_unref(output.0);
-        av::av_hwframe_transfer_data(output.0, source.0, 0)
-    };
-    if rc < 0 {
-        return Err(MediaError::DeviceUnavailable);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    allocation: (i32, i32),
+    visible: (i32, i32),
+    software: i32,
+}
+pub(super) struct Download {
+    frame: Frame,
+    layout: Option<Layout>,
+}
+impl Download {
+    pub(super) fn new() -> Result<Self, MediaError> {
+        Ok(Self {
+            frame: Frame::new()?,
+            layout: None,
+        })
     }
-    Ok(())
+
+    // FFmpeg exposes AVHWFramesContext through an AVBufferRef typed as a byte array.
+    #[allow(clippy::cast_ptr_alignment)]
+    pub(super) fn copy(&mut self, source: &Frame) -> Result<&av::AVFrame, MediaError> {
+        let surface = source.data();
+        // SAFETY: for a received HW frame the reference is kept alive by source. FFmpeg
+        // defines the referent as AVHWFramesContext. Read only the layout, never store its address.
+        let ctx = unsafe {
+            surface.hw_frames_ctx.as_ref().and_then(|r| {
+                let pointer = r.data.cast::<av::AVHWFramesContext>();
+                if pointer.is_aligned() {
+                    pointer.as_ref()
+                } else {
+                    None
+                }
+            })
+        }
+        .ok_or(MediaError::DeviceUnavailable)?;
+        let current = Layout {
+            allocation: (ctx.width, ctx.height),
+            visible: (surface.width, surface.height),
+            software: ctx.sw_format as i32,
+        };
+        let destination = self.frame.0;
+        // SAFETY: only this decoder uses the destination. Reuse an FFmpeg-allocated frame
+        // only if both the padded and visible dimensions and format match and it is writable.
+        // On changes the library selects the transfer format and owns the new allocation.
+        let status = unsafe {
+            if self.layout != Some(current) || av::av_frame_is_writable(destination) != 1 {
+                av::av_frame_unref(destination);
+            }
+            av::av_hwframe_transfer_data(destination, source.0, 0)
+        };
+        if status < 0 {
+            self.layout = None;
+            return Err(MediaError::DeviceUnavailable);
+        }
+        self.layout = Some(current);
+        Ok(self.frame.data())
+    }
 }
 
 #[cfg(test)]

@@ -131,9 +131,12 @@ impl AudioEngine {
         let external = Arc::new(Mutex::new(external));
         #[cfg(feature = "cpal")]
         let owner = Arc::clone(&external);
+        let (ready, barrier) = bounded(1);
         let worker = thread::Builder::new()
             .name("skmix-audio".into())
             .spawn(move || {
+                let _priority = skmix_platform::ProAudio::enter();
+                ready.send(()).map_err(|_| MediaError::Disconnected)?;
                 while let Ok(request) = rx.recv() {
                     match request {
                         Request::Replace(id, rx) => {
@@ -199,6 +202,7 @@ impl AudioEngine {
                 }
                 Ok(())
             })?;
+        barrier.recv().map_err(|_| MediaError::Disconnected)?;
         Ok(Self {
             requests: Some(tx),
             output,

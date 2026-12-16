@@ -1,0 +1,200 @@
+# SKMIX offline field profile. Make a separate copy before editing.
+# Use run_field_test. Recording is redirected to the local result directory.
+# The runner prefers the configured encoder when available and checks fallback choices.
+schema_version = 1
+
+[project]
+fps = "Fps25"
+width = 1920
+height = 1080
+signal_lost_timeout_ms = 500
+
+[[inputs]]
+label = "Input 1"
+audio_channel_pair = 0
+
+[inputs.source]
+kind = "TestPattern"
+width = 1280
+height = 720
+fps = 25
+tone_hz = 440
+
+[[inputs]]
+label = "Input 2"
+audio_channel_pair = 0
+
+[inputs.source]
+kind = "Png"
+path = "media/slate.png"
+
+[[inputs]]
+label = "Input 3"
+audio_channel_pair = 0
+
+[inputs.source]
+kind = "Mp4Loop"
+path = "media/loop.mp4"
+hw_decode = true
+
+[[inputs]]
+label = "Input 4"
+audio_channel_pair = 0
+
+[inputs.source]
+kind = "TestPattern"
+width = 1280
+height = 720
+fps = 25
+tone_hz = 440
+
+[audio]
+source = "AudioFollowVideo"
+gain_db = 0.0
+muted = false
+aac_bitrate_kbps = 256
+buses = [
+    { gain_db = 0.0, muted = false, target_lufs = -23.0 },
+    { gain_db = 0.0, muted = false, target_lufs = -23.0 },
+    { gain_db = 0.0, muted = false, target_lufs = -23.0 },
+]
+
+[[audio.inputs]]
+gain_db = -6.0
+muted = false
+afv = false
+send_master = true
+send_a = false
+send_b = true
+
+[audio.inputs.channel_matrix]
+l_to_l = true
+l_to_r = false
+r_to_l = false
+r_to_r = true
+
+[[audio.inputs]]
+gain_db = -6.0
+muted = false
+afv = false
+send_master = false
+send_a = false
+send_b = false
+
+[audio.inputs.channel_matrix]
+l_to_l = true
+l_to_r = false
+r_to_l = false
+r_to_r = true
+
+[[audio.inputs]]
+gain_db = -6.0
+muted = false
+afv = false
+send_master = false
+send_a = false
+send_b = true
+
+[audio.inputs.channel_matrix]
+l_to_l = true
+l_to_r = false
+r_to_l = false
+r_to_r = true
+
+[[audio.inputs]]
+gain_db = -6.0
+muted = false
+afv = false
+send_master = false
+send_a = true
+send_b = false
+
+[audio.inputs.channel_matrix]
+l_to_l = true
+l_to_r = false
+r_to_l = false
+r_to_r = true
+
+[[audio.inputs]]
+gain_db = 0.0
+muted = false
+afv = false
+send_master = false
+send_a = false
+send_b = false
+
+[audio.inputs.channel_matrix]
+l_to_l = true
+l_to_r = false
+r_to_l = false
+r_to_r = true
+
+[encode]
+latency_preset = "Low"
+recording_mode = "SameAsStream"
+
+[encode.stream]
+backend = "Nvenc"
+rate_control = "Cbr"
+bitrate_kbps = 4500
+max_bitrate_kbps = 4500
+vbv_buffer_kbps = 4500
+keyint_sec = 2
+bframes = 0
+lookahead_frames = 0
+preset = "p4"
+aq_mode = 1
+multipass = false
+
+[[outputs.rtmp]]
+audio_bus = "Master"
+enabled = false
+name = "RTMP 1"
+url = "rtmp://localhost/live"
+stream_key = ""
+rw_timeout_ms = 5000
+
+[[outputs.rtmp]]
+audio_bus = "Master"
+enabled = false
+name = "RTMP 2"
+url = "rtmps://localhost/live"
+stream_key = ""
+rw_timeout_ms = 5000
+
+[outputs.recording]
+audio_bus = "Master"
+enabled = true
+output_dir = "recordings"
+container = "Mkv"
+filename_template = "SKMIX_%Y%m%d_%H%M%S"
+min_free_space_mb = 1024
+
+[outputs.srt]
+audio_bus = "Master"
+enabled = false
+mode = "Caller"
+address = "127.0.0.1"
+port = 9000
+latency_ms = 120
+
+[outputs.ndi]
+audio_bus = "Master"
+enabled = false
+sender_name = "SKMIX"
+
+[outputs.sdi]
+audio_bus = "Master"
+enabled = false
+
+[outputs.sdi.target]
+kind = "DeckLink"
+device_index = 0
+duplex_mode = "Half"
+pixel_format = "V210"
+preroll_frames = 3
+
+[outputs.hdmi]
+audio_bus = "Master"
+enabled = false
+monitor_index = 0

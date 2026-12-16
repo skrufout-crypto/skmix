@@ -123,7 +123,7 @@ enum Phase {
 pub(crate) struct Decoder {
     // Field order releases frames before their contexts and demuxer.
     frame: Frame,
-    staging: Frame,
+    staging: codec::Download,
     packet: Packet,
     resampler: Audio,
     video: Codec,
@@ -189,7 +189,7 @@ impl Decoder {
             .transpose()?;
         Ok(Self {
             frame: Frame::new()?,
-            staging: Frame::new()?,
+            staging: codec::Download::new()?,
             packet: Packet::new()?,
             resampler: Audio::default(),
             video,

@@ -374,23 +374,32 @@ impl SrtSocket {
     /// RTT (ms), loss (%) and sending rate (Mbit/s) since the previous sample.
     #[must_use]
     pub fn stats(&mut self) -> (f64, f64, f64) {
+        self.sample()
+            .map_or((0.0, 0.0, 0.0), |s| (s.rtt_ms, s.loss_pct, s.mbps))
+    }
+
+    pub(crate) fn sample(&mut self) -> Option<crate::worker::SrtSample> {
         // SAFETY: The C record contains only numeric fields. The SDK
         // overwrites this zeroed stack allocation synchronously, clearing
         // interval counters without resetting cumulative statistics.
         let sample = unsafe {
             let mut stats = std::mem::zeroed::<raw::SRT_TRACEBSTATS>();
             if raw::srt_bistats(self.id, &raw mut stats, 1, 1) < 0 {
-                return (0.0, 0.0, 0.0);
+                return None;
             }
             stats
         };
         let sent = f64::from(u32::try_from(sample.pktSent).unwrap_or(u32::MAX));
         let lost = f64::from(sample.pktSndLoss.max(0));
-        (
-            sample.msRTT,
-            (100.0 * lost / sent.max(1.0)).min(100.0),
-            sample.mbpsSendRate,
-        )
+        Some(crate::worker::SrtSample {
+            rtt_ms: sample.msRTT,
+            loss_pct: (100.0 * lost / sent.max(1.0)).min(100.0),
+            mbps: sample.mbpsSendRate,
+            sent: sample.pktSentTotal,
+            lost: sample.pktSndLossTotal,
+            retransmitted: sample.pktRetransTotal,
+            dropped: sample.pktSndDropTotal,
+        })
     }
 }
 

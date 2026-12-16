@@ -1,0 +1,28 @@
+# Extract the portable archive to /opt/skmix. The first boot generates a
+# private session with all outputs disabled. Stop before editing it.
+[Unit]
+Description=SKMIX headless mixer
+After=network-online.target
+Wants=network-online.target
+StartLimitBurst=3
+StartLimitIntervalSec=120
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=skmix
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/skmix
+UMask=0077
+ExecStart=/opt/skmix/skmix --headless
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

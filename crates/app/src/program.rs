@@ -26,6 +26,7 @@ pub(crate) struct Program {
     pub changes: Sender<Change>,
     #[cfg(feature = "gui")]
     pub views: Views,
+    gate: Option<Sender<()>>,
     live: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<(), MediaError>>>,
 }
@@ -113,14 +114,39 @@ impl Program {
         let (changes, updates) = bounded(12);
         let live = Arc::new(AtomicBool::new(true));
         let running = live.clone();
+        let (ready, prepared) = bounded(1);
+        let (gate, start) = bounded(1);
         let worker = thread::Builder::new()
             .name("skmix-program".into())
             .spawn(move || {
+                let _priority = skmix_platform::ProAudio::enter();
+                session.warm_up(&mut sink)?;
+                ready.send(()).map_err(|_| MediaError::Disconnected)?;
+                if start.recv().is_err() {
+                    return Ok(());
+                }
                 let result = run(&mut session, &mut sink, &running, &updates, &rx, limit);
+                // The controller samples the last live frame before stop() releases
+                // the session. Otherwise the final second can already show a partly
+                // destroyed GPU, an artificially low RSS and missing device handles.
+                if result.is_ok() && limit.is_some() {
+                    let until = std::time::Instant::now() + std::time::Duration::from_millis(150);
+                    while running.load(Ordering::Acquire) && std::time::Instant::now() < until {
+                        thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
                 let final_audio = session.finish(&mut sink);
                 result.and(final_audio.map(|_| ()))
             })?;
+        if prepared.recv().is_err() {
+            return Err(worker
+                .join()
+                .ok()
+                .and_then(Result::err)
+                .unwrap_or(MediaError::Disconnected));
+        }
         Ok(Self {
+            gate: Some(gate),
             telemetry,
             commands,
             changes,
@@ -130,11 +156,15 @@ impl Program {
             worker: Some(worker),
         })
     }
+    pub fn start_clock(&mut self) -> bool {
+        self.gate.take().is_some_and(|gate| gate.send(()).is_ok())
+    }
     pub fn finished(&self) -> bool {
         self.worker.as_ref().is_some_and(JoinHandle::is_finished)
     }
     pub fn stop(&mut self) -> Result<(), MediaError> {
         self.live.store(false, Ordering::Release);
+        self.gate.take();
         if let Some(worker) = self.worker.take() {
             return worker
                 .join()

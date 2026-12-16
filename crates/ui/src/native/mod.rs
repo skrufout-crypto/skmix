@@ -61,16 +61,41 @@ struct MainWindow {
 impl MainWindow {
     #[allow(clippy::cast_possible_truncation)]
     fn create(events: &ActiveEventLoop) -> Result<Self, String> {
+        let mut attributes = Window::default_attributes()
+            .with_title("SKMIX · Эфир")
+            .with_theme(Some(winit::window::Theme::Dark))
+            .with_inner_size(PhysicalSize::new(1680, 940))
+            .with_min_inner_size(PhysicalSize::new(960, 540))
+            .with_maximized(true);
+        // Never flash a laboratory window over an on-air primary display.
+        if std::env::var_os("SKMIX_LAB_SECONDARY").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let primary = events
+                .primary_monitor()
+                .ok_or("primary display unavailable")?;
+            let monitor = events
+                .available_monitors()
+                .find(|m| *m != primary)
+                .ok_or("secondary display unavailable")?;
+            let origin = monitor.position();
+            let size = monitor.size();
+            if size.width < 1024 || size.height < 640 {
+                return Err("secondary display too small".into());
+            }
+            attributes = attributes
+                .with_maximized(false)
+                .with_active(false)
+                .with_inner_size(PhysicalSize::new(
+                    1680.min(size.width - 64),
+                    940.min(size.height - 100),
+                ))
+                .with_position(winit::dpi::PhysicalPosition::new(
+                    origin.x + 24,
+                    origin.y + 40,
+                ));
+        }
         let window = Arc::new(
             events
-                .create_window(
-                    Window::default_attributes()
-                        .with_title("SKMIX · Эфир")
-                        .with_theme(Some(winit::window::Theme::Dark))
-                        .with_inner_size(PhysicalSize::new(1680, 940))
-                        .with_min_inner_size(PhysicalSize::new(960, 540))
-                        .with_maximized(true),
-                )
+                .create_window(attributes)
                 .map_err(|e| e.to_string())?,
         );
         let ctx = Context::default();

@@ -66,8 +66,38 @@ fn nvenc_quality_speed_and_compatibility_retry() {
     let map = options(&p, false);
     assert_eq!(map["preset"], "p4");
     assert_eq!(map["multipass"], "disabled");
+    assert_eq!(map["tune"], "ull");
     assert_eq!(map["delay"], "0");
     assert_eq!(map["zerolatency"], "1");
+}
+
+#[test]
+fn nvenc_cbr_requests_padding_only_for_native_cbr() {
+    let mut profile = AppConfig::default().encode.stream;
+    profile.backend = VideoBackend::Nvenc;
+    profile.preset = "p4".into();
+    profile.rate_control = RateControl::Cbr;
+    assert_eq!(options(&profile, false)["cbr_padding"], "1");
+    assert!(!options(&profile, true).contains_key("cbr_padding"));
+    for mode in [RateControl::Cqp, RateControl::Vbr] {
+        profile.rate_control = mode;
+        assert!(!options(&profile, false).contains_key("cbr_padding"));
+    }
+}
+
+#[test]
+fn nvenc_ull_requires_no_reordering_and_no_lookahead() {
+    let mut profile = AppConfig::default().encode.stream;
+    profile.backend = VideoBackend::Nvenc;
+    profile.preset = "p7".into();
+    for (b, look, compatible) in [(1, 0, false), (0, 1, false), (0, 0, true)] {
+        profile.bframes = b;
+        profile.lookahead_frames = look;
+        let args = options(&profile, compatible);
+        for key in ["tune", "delay", "zerolatency"] {
+            assert!(!args.contains_key(key));
+        }
+    }
 }
 
 #[test]

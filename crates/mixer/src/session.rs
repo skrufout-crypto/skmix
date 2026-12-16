@@ -178,6 +178,24 @@ impl MixerSession {
         Ok(())
     }
 
+    /// Exercise the selected mixer and discard private pre-roll frames before time zero.
+    /// # Errors
+    /// Fails if streaming has begun or the backend cannot retire its pre-roll.
+    pub fn warm_up(&mut self, sink: &mut impl MixerSink) -> Result<(), MediaError> {
+        if self.clock.is_some() {
+            return Err(MediaError::InvalidConfig("clock already started".into()));
+        }
+        if let Some(flag) = sink.wants_uyvy() {
+            self.engine.set_uyvy(flag);
+        }
+        self.engine.prime(&self.inputs, sink.wants_nv12())?;
+        #[cfg(feature = "gpu")]
+        if let Some(views) = self.engine.initial_views() {
+            sink.views(views);
+        }
+        Ok(())
+    }
+
     /// Drive one master deadline on the calling thread. This is the same step
     /// used by spawn, exposed to permit instrumented finite-duration sessions.
     ///

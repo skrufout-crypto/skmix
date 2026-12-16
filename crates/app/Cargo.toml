@@ -24,10 +24,11 @@ srt = ["inputs/srt", "outputs/srt"]
 decklink = ["inputs/decklink", "outputs/decklink"]
 aja-ntv2 = ["inputs/aja-ntv2", "outputs/aja-ntv2"]
 capture = ["inputs/capture"]
-ffmpeg = ["inputs/ffmpeg", "encode/ffmpeg", "outputs/ffmpeg"]
+ffmpeg = ["dep:sha2", "inputs/ffmpeg", "encode/ffmpeg", "outputs/ffmpeg"]
 gpl-codecs = ["ffmpeg", "encode/gpl-codecs"]
 
 [dependencies]
+skmix_platform.workspace = true
 skmix_core.workspace = true
 mixer = { path = "../mixer", default-features = false }
 ui = { path = "../ui", optional = true }
@@ -42,8 +43,8 @@ encode.workspace = true
 outputs.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tracing-appender.workspace = true
 clap.workspace = true
+sha2 = { version = "0.10.9", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

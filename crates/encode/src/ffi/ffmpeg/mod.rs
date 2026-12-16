@@ -104,6 +104,12 @@ impl Codec {
                 av::AV_OPT_SEARCH_CHILDREN,
             )
         };
+        // Older FFmpeg builds have CBR but no NVENC filler-data switch.
+        // Retain every other requested option instead of downgrading the preset.
+        if rc == av::AVERROR_OPTION_NOT_FOUND && key == "cbr_padding" {
+            tracing::warn!("NVENC CBR padding unavailable in this FFmpeg build");
+            return Ok(());
+        }
         if rc < 0 {
             return Err(MediaError::InvalidConfig(format!(
                 "unsupported encoder option {key} ({rc})"

@@ -13,6 +13,7 @@ default = ["cpal"]
 cpal = ["dep:cpal", "dep:crossbeam-queue"]
 
 [dependencies]
+skmix_platform.workspace = true
 skmix_core.workspace = true
 skmix_config.workspace = true
 crossbeam-channel.workspace = true
