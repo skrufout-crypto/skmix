@@ -67,6 +67,8 @@ struct MainWindow {
     state: egui_winit::State,
     surface: Option<Surface>,
     resize_at: Option<Instant>,
+    #[cfg(windows)]
+    sizing: bool,
 }
 
 impl MainWindow {
@@ -125,6 +127,8 @@ impl MainWindow {
             state,
             surface: None,
             resize_at: None,
+            #[cfg(windows)]
+            sizing: false,
         })
     }
 
@@ -137,6 +141,10 @@ impl MainWindow {
         let dragging = self
             .resize_at
             .is_some_and(|t| t.elapsed() < Duration::from_millis(90));
+        // A pause between two very small movements can last seconds.
+        // Wait for the outer event loop before rebuilding the swapchain.
+        #[cfg(windows)]
+        let dragging = self.sizing || dragging;
         if !dragging {
             self.resize_at = None;
         }
@@ -319,6 +327,9 @@ impl<H: Host> Application<H> {
         if let Some(main) = &self.main {
             self.frame.gui_minimized =
                 main.window.is_minimized().unwrap_or(false) || main.window.inner_size().height == 0;
+            if self.frame.gui_minimized {
+                self.frame.cadence.pause();
+            }
             if !self.frame.gui_minimized {
                 main.window.request_redraw();
             }
@@ -404,13 +415,21 @@ impl<H: Host> ApplicationHandler<Wake> for Application<H> {
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     main.resize_at = Some(Instant::now());
+                    #[cfg(windows)]
+                    {
+                        main.sizing = true;
+                    }
                     #[cfg(not(windows))]
                     main.window.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested if !self.frame.gui_minimized => {
+                let resizing = main.resize_at.is_some();
                 match main.draw(&mut self.console, &self.frame) {
                     Ok(true) => {
+                        if self.frame.snapshot.clock.ticks > 0 {
+                            self.frame.cadence.presented(Instant::now(), resizing);
+                        }
                         self.sample_count += 1;
                         self.frame.gui_frames += 1;
                         self.dispatch();
@@ -423,6 +442,13 @@ impl<H: Host> ApplicationHandler<Wake> for Application<H> {
                 }
             }
             _ => {}
+        }
+    }
+
+    #[cfg(windows)]
+    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        if let Some(main) = &mut self.main {
+            main.sizing = false;
         }
     }
 

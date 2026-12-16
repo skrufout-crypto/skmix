@@ -28,8 +28,7 @@ jobs:
       - name: Install distribution packages without hardware SDKs
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libasound2-dev linux-libc-dev libwayland-dev libxkbcommon-dev libx11-dev libsrt-openssl-dev libssl-dev
+          bash scripts/ci_ubuntu_media.sh
       - name: Install pinned shared FFmpeg and libclang
         if: runner.os == 'Windows'
         shell: pwsh

@@ -72,6 +72,10 @@ pub struct Shutdown {
 }
 #[derive(Default, Clone, Copy)]
 pub(crate) struct WindowStats {
+    pub max_gap_us: u64,
+    pub resize_max_us: u64,
+    pub resize_intervals: u64,
+    pub resize_over_25ms: u64,
     pub frames: u64,
     pub fps: f64,
     pub minimized: bool,

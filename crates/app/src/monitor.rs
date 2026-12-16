@@ -172,6 +172,8 @@ impl Monitor {
             "video_encoders":s.active_video_encoders,"aac_encoders":s.active_aac_encoders,
             "encode_video_drops":s.encoders.map(|e|e.dropped_video),"encode_audio_drops":s.encoders.map(|e|e.dropped_audio),
             "audio_drops":m.audio_output_drops,"audio_ns":s.audio_process_ns,"audio_peak_ns":self.audio_peak,"audio":audio,
+            "gui_max_gap_us":window.max_gap_us,"gui_resize_max_us":window.resize_max_us,
+            "gui_resize_intervals":window.resize_intervals,"gui_resize_over_25ms":window.resize_over_25ms,
             "gui_frames":window.frames,"gui_fps":window.fps,"minimized":window.minimized,
             "hdmi":window.hdmi,"hdmi_frames":window.presents
         }));

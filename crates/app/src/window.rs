@@ -84,6 +84,10 @@ impl Host for WindowHost {
     fn poll(&mut self, frame: &mut Frame) {
         if let Some(mut view) = self.port.state.try_lock() {
             view.window = WindowStats {
+                max_gap_us: frame.cadence.max_us,
+                resize_max_us: frame.cadence.resize_max_us,
+                resize_intervals: frame.cadence.resize_intervals,
+                resize_over_25ms: frame.cadence.resize_over_25ms,
                 frames: frame.gui_frames,
                 fps: frame.gui_fps,
                 minimized: frame.gui_minimized,

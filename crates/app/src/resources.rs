@@ -37,7 +37,7 @@ fn writers() -> Option<u64> {
     Some(units()? + JOURNAL.load(Ordering::Relaxed) + SNAPSHOTS.load(Ordering::Relaxed))
 }
 
-pub const COLUMNS:&str="kind,second,wall_ms,ticks,rss_bytes,private_bytes,handles,threads,logical,reference_mhz,cycles,cycles_per_frame,cycle_cpu_pct,time_cpu_pct,cpu_us_per_frame,gpu_3d_pct,gpu_encode_pct,gpu_decode_pct,other_gpu_pct,noisy,writer_cycles,writer_pct,in_use,pool_failures,program_drops,rec_drops,all_output_drops,missed,audio_drops,video_drops,aac_drops,fps,gui_fps,record_bytes,encoder_count,aac_count,lufs_m,lufs_a,lufs_b,writer_dropped,stop_us,active_mask,clip_total";
+pub const COLUMNS:&str="kind,second,wall_ms,ticks,rss_bytes,private_bytes,handles,threads,logical,reference_mhz,cycles,cycles_per_frame,cycle_cpu_pct,time_cpu_pct,cpu_us_per_frame,gpu_3d_pct,gpu_encode_pct,gpu_decode_pct,other_gpu_pct,noisy,writer_cycles,writer_pct,in_use,pool_failures,program_drops,rec_drops,all_output_drops,missed,audio_drops,video_drops,aac_drops,fps,gui_fps,record_bytes,encoder_count,aac_count,lufs_m,lufs_a,lufs_b,writer_dropped,stop_us,active_mask,clip_total,gui_max_gap_us,gui_resize_max_us,gui_resize_intervals,gui_resize_over_25ms";
 
 #[derive(Default)]
 pub struct Csv {
@@ -192,6 +192,10 @@ impl Csv {
                 .map(|i: usize| num(&row["audio"][i]["clipped"]))
                 .sum::<u64>()
                 .to_string(),
+            num(&row["gui_max_gap_us"]).to_string(),
+            num(&row["gui_resize_max_us"]).to_string(),
+            num(&row["gui_resize_intervals"]).to_string(),
+            num(&row["gui_resize_over_25ms"]).to_string(),
         ]
     }
 }
