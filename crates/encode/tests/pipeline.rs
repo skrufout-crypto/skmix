@@ -2,7 +2,7 @@
 #![cfg(feature = "gpl-codecs")]
 #![forbid(unsafe_code)]
 use encode::{EncodePipeline, PacketQueue, VideoEncoder};
-use skmix_config::{AppConfig, EncodeConfig, RecordingMode, VideoBackend};
+use skmix_config::{AppConfig, EncodeConfig, RecordingMode, StreamFpsMode, VideoBackend};
 use skmix_core::{
     AudioFormat, AudioFrame, ColorMatrix, ColorRange, FramePool, FrameRate, OutputId, PixelFormat,
     Pts90k, StreamKind, VideoFormat, VideoFrame,
@@ -47,17 +47,152 @@ fn video() -> VideoFrame {
 }
 
 fn audio() -> AudioFrame {
-    let mut lease = FramePool::new("stereo", 1, 6400).try_acquire().unwrap();
+    audio_block(800)
+}
+
+fn audio_block(samples: usize) -> AudioFrame {
+    let mut lease = FramePool::new("stereo", 1, samples * 8)
+        .try_acquire()
+        .unwrap();
     lease.as_mut_slice().fill(0);
     AudioFrame::new(
         lease.into_shared(),
         AudioFormat::STEREO_48K,
-        800,
+        samples,
         Pts90k(0),
         Instant::now(),
         0,
     )
     .unwrap()
+}
+
+fn check_clock(queue: &PacketQueue, fps: FrameRate, end: i64) {
+    let mut video_pts = 0;
+    let mut audio_pts = 0;
+    while let Some(p) = queue.try_pop() {
+        assert_eq!(p.dts, p.pts);
+        match p.kind {
+            StreamKind::VideoH264 => {
+                assert_eq!(p.duration_90k, fps.pts_increment_90khz());
+                assert_eq!(p.pts.0, video_pts);
+                video_pts += p.duration_90k;
+            }
+            StreamKind::AudioAac => {
+                assert_eq!(p.duration_90k, 1920);
+                assert_eq!(p.pts.0, audio_pts);
+                audio_pts += p.duration_90k;
+            }
+        }
+    }
+    assert_eq!(queue.dropped_count(), 0);
+    assert_eq!((video_pts, audio_pts), (end, end));
+}
+
+#[test]
+fn half_rate_streams_preserve_aac_and_the_independent_archive_clock() {
+    // Both spans are exact multiples of 1024 PCM samples. AAC tail padding
+    // cannot mask a drift, duplicate or omitted block.
+    for (project, ticks) in [(FrameRate::Fps50, 16), (FrameRate::Fps60, 32)] {
+        for mode in [
+            StreamFpsMode::HalfRateDecimate,
+            StreamFpsMode::HalfRateBlend,
+        ] {
+            let mut cfg = cpu();
+            cfg.stream_fps_mode = mode;
+            cfg.recording_mode = RecordingMode::Independent(cfg.stream.clone());
+            let mut pipe = EncodePipeline::new(&cfg, project, 192).unwrap();
+            let stream = PacketQueue::new(128);
+            let record = PacketQueue::new(128);
+            let half = mode.output_fps(project);
+            assert_eq!(
+                pipe.attach(OutputId::Rtmp1, stream.clone()).unwrap().fps,
+                half
+            );
+            assert_eq!(
+                pipe.attach(OutputId::Recorder, record.clone()).unwrap().fps,
+                project
+            );
+            // Staging a different configuration cannot retime an open lane.
+            cfg.stream_fps_mode = StreamFpsMode::ProjectNative;
+            pipe.configure(&cfg, 192).unwrap();
+            assert_eq!(
+                pipe.attach(OutputId::Srt, PacketQueue::new(128))
+                    .unwrap()
+                    .fps,
+                half
+            );
+            let mut native = video();
+            let mut blend = video();
+            let mut pcm = audio_block(project.samples_per_frame_48k());
+            let step = project.pts_increment_90khz();
+            let deadline = Instant::now() + std::time::Duration::from_secs(8);
+            for n in 0..ticks {
+                // Limit simulated ticks in flight on both asynchronous queues.
+                while Arc::strong_count(&pcm.buffer) > 31 || pipe.stats().record.frames + 4 < n {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                native.pts = Pts90k(i64::try_from(n).unwrap() * step);
+                pcm.pts = native.pts;
+                let pair = if mode == StreamFpsMode::HalfRateBlend && n % 2 == 1 {
+                    blend.pts = Pts90k(native.pts.0 - step);
+                    Some(&blend)
+                } else {
+                    None
+                };
+                pipe.try_video_pair(&native, pair).unwrap();
+                pipe.try_audio(&pcm).unwrap();
+            }
+            pipe.stop().unwrap();
+            let end = i64::try_from(ticks).unwrap() * step;
+            check_clock(&stream, half, end);
+            check_clock(&record, project, end);
+            let stats = pipe.stats();
+            assert_eq!(stats.stream.dropped_audio + stats.stream.dropped_video, 0);
+            assert_eq!(stats.record.dropped_audio + stats.record.dropped_video, 0);
+        }
+    }
+}
+
+#[test]
+fn shared_recorder_inherits_live_hrd_and_half_rate_when_joining_late() {
+    let mut cfg = cpu();
+    cfg.stream_fps_mode = StreamFpsMode::HalfRateDecimate;
+    let pipe = EncodePipeline::new(&cfg, FrameRate::Fps50, 192).unwrap();
+    let stream = PacketQueue::new(128);
+    let original = pipe.attach(OutputId::Rtmp1, stream.clone()).unwrap();
+    let mut frame = video();
+    pipe.try_video(&frame).unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(8);
+    while pipe.stats().stream.frames == 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    pipe.set_stream_bitrate_kbps(4000).unwrap();
+    while pipe.stats().stream.target_kbps != 4000 {
+        assert!(Instant::now() < deadline);
+        assert_eq!(pipe.stats().stream.reconfig_failures, 0);
+        frame.pts.0 += 1800;
+        pipe.try_video(&frame).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    let recorder = PacketQueue::new(8);
+    let joined = pipe.attach(OutputId::Recorder, recorder.clone()).unwrap();
+    let first_pts = (frame.pts.0 / 3600 + 1) * 3600;
+    assert_eq!(joined.fps, FrameRate::Fps25);
+    assert_eq!(joined.video_kbps, 4000);
+    assert_ne!(joined.video_extradata, original.video_extradata);
+    for _ in 0..2 {
+        frame.pts.0 += 1800;
+        pipe.try_video(&frame).unwrap();
+    }
+    pipe.stop().unwrap();
+    let idr = recorder.try_pop().unwrap();
+    assert!(idr.is_keyframe);
+    assert_eq!(idr.duration_90k, 3600);
+    assert_eq!(idr.pts.0, first_pts);
+    assert!(recorder.is_empty());
+    assert!(std::iter::from_fn(|| stream.try_pop()).any(|p| Arc::ptr_eq(&p, &idr)));
 }
 
 #[test]

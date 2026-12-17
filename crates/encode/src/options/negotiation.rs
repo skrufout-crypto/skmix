@@ -1,7 +1,7 @@
 //! Ordered capability negotiation. No candidate can alter the output dimensions,
 //! rate-control family, frame rate or colour contract.
-use super::{video_options, Options, RateControl, VideoBackend, VideoEncodeProfile};
-use skmix_core::{EffectiveEncodeProfile, MediaError};
+use super::{peak_bytes, video_options, Options, RateControl, VideoBackend, VideoEncodeProfile};
+use skmix_core::{EffectiveEncodeProfile, FrameRate, MediaError};
 use VideoBackend::{Amf, Auto, MediaFoundation, Nvenc, Qsv, Vaapi, X264};
 
 pub(crate) const ORDER: &[VideoBackend] = &[
@@ -23,6 +23,32 @@ pub(crate) struct Candidate {
 }
 
 impl Candidate {
+    /// AMF exposes a per-access-unit limit. x264 and QSV expose the initial
+    /// CPB credit (first IDR only). Intel's `MaxFrameSizeI` is ignored in CBR
+    /// and the `FFmpeg` NVENC wrapper does not consume `rc_init_occupancy`.
+    pub fn bound_peak(&mut self, fps: FrameRate) {
+        if self.profile.rate_control != RateControl::Cbr {
+            return;
+        }
+        let bits = peak_bytes(self.profile.bitrate_kbps, fps) * 8;
+        let (key, value) = match self.profile.backend {
+            Qsv | X264 => {
+                let vbv = self
+                    .profile
+                    .vbv_buffer_kbps
+                    .unwrap_or(self.profile.bitrate_kbps);
+                ("rc_init_occupancy", bits.min(vbv * 1000))
+            }
+            Amf => ("max_au_size", bits),
+            _ => return,
+        };
+        if self.downgraded.contains(&key) {
+            return;
+        }
+        self.options.retain(|(k, _)| *k != key);
+        self.options.push((key, value.to_string()));
+    }
+
     pub fn effective(&self) -> EffectiveEncodeProfile {
         let p = &self.profile;
         let backend = match p.backend {
@@ -81,7 +107,11 @@ impl Candidate {
 
     fn relax(&mut self, step: u8) -> Result<(), MediaError> {
         match step {
-            1 => self.remove("b_ref_mode", "b_ref_mode"),
+            1 => {
+                self.remove("rc_init_occupancy", "rc_init_occupancy");
+                self.remove("max_au_size", "max_au_size");
+                self.remove("b_ref_mode", "b_ref_mode");
+            }
             2 => {
                 self.remove("multipass", "multipass");
                 self.profile.multipass = false;
@@ -121,6 +151,7 @@ impl Candidate {
 
 fn candidates<T>(
     p: &VideoEncodeProfile,
+    fps: FrameRate,
     mut open: impl FnMut(Candidate) -> Result<T, MediaError>,
 ) -> Result<T, MediaError> {
     let mut profile = p.clone();
@@ -130,6 +161,7 @@ fn candidates<T>(
         profile,
         downgraded: Vec::new(),
     };
+    candidate.bound_peak(fps);
     let mut result = open(candidate.clone());
     if p.backend == X264 {
         return result;
@@ -149,20 +181,29 @@ fn candidates<T>(
 
 fn select<T>(
     requested: &VideoEncodeProfile,
+    fps: FrameRate,
     order: &[VideoBackend],
     mut open: impl FnMut(Candidate) -> Result<T, MediaError>,
 ) -> Result<T, MediaError> {
     if requested.backend != Auto {
-        return candidates(requested, open);
+        return candidates(requested, fps, open);
     }
     let mut last = MediaError::DeviceUnavailable;
     for &backend in order {
         let mut profile = requested.clone();
         profile.backend = backend;
         if backend == X264 {
-            profile.preset = "veryfast".into();
+            if requested.preset == "p7" && requested.lookahead_frames == 28 {
+                profile.lookahead_frames = 32;
+            }
+            profile.preset = if requested.preset == "p7" {
+                "medium"
+            } else {
+                "veryfast"
+            }
+            .into();
         }
-        match candidates(&profile, &mut open) {
+        match candidates(&profile, fps, &mut open) {
             Ok(encoder) => return Ok(encoder),
             Err(error) => {
                 tracing::debug!(?backend,%error,"Auto encoder unavailable");
@@ -175,9 +216,10 @@ fn select<T>(
 
 pub(crate) fn negotiate<T>(
     requested: &VideoEncodeProfile,
+    fps: FrameRate,
     open: impl FnMut(Candidate) -> Result<T, MediaError>,
 ) -> Result<T, MediaError> {
-    select(requested, ORDER, open)
+    select(requested, fps, ORDER, open)
 }
 
 #[cfg(test)]
@@ -195,7 +237,7 @@ mod tests {
         p.aq_mode = 3;
         p.lookahead_frames = 24;
         let mut attempts = 0;
-        let effective = negotiate(&p, |c| {
+        let effective = negotiate(&p, FrameRate::Fps60, |c| {
             attempts += 1;
             if c.options
                 .iter()
@@ -222,7 +264,7 @@ mod tests {
         p.preset = "p7".into();
         p.aq_mode = 3;
         p.lookahead_frames = 32;
-        let effective = negotiate(&p, |c| {
+        let effective = negotiate(&p, FrameRate::Fps60, |c| {
             if c.profile.bframes > 0 {
                 Err(MediaError::UnsupportedFormat)
             } else {
@@ -245,7 +287,7 @@ mod tests {
         for chosen in [MediaFoundation, Vaapi, X264] {
             let mut tried = Vec::new();
             let order = [Nvenc, Qsv, Amf, MediaFoundation, Vaapi, X264];
-            let c = select(&p, &order, |c| {
+            let c = select(&p, FrameRate::Fps60, &order, |c| {
                 tried.push(c.profile.backend);
                 if c.profile.backend == chosen {
                     Ok(c)
@@ -266,7 +308,7 @@ mod tests {
             }
         }
         p.backend = Nvenc;
-        assert!(negotiate(&p, |c| {
+        assert!(negotiate(&p, FrameRate::Fps60, |c| {
             assert_eq!(c.profile.backend, Nvenc);
             Err::<(), _>(MediaError::DeviceUnavailable)
         })

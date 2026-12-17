@@ -32,6 +32,8 @@ jobs:
         run: bash .githooks/pre-commit
       - name: Check the Rust safety boundary and list native calls
         run: python scripts/check_inputs_ffi.py
+      - name: Check the isolated RTMP link model and byte integrity
+        run: python scripts/test_rtmp_wan.py
       - name: Install Rust and quality tools
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable

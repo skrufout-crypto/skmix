@@ -1,7 +1,8 @@
 use egui::{ComboBox, DragValue, Ui};
 use skmix_config::{
     AppConfig, LatencyPreset as Delay, RateControl as Rate, RecordingContainer as Container,
-    RecordingMode, VideoBackend as Backend, VideoEncodeProfile as Profile, VIDEO_KBPS,
+    RecordingMode, StreamFpsMode as Fps, VideoBackend as Backend, VideoEncodeProfile as Profile,
+    VIDEO_KBPS,
 };
 
 use super::{field, group, select, text_input, AMBER, DIM};
@@ -27,23 +28,7 @@ fn name(backend: Backend) -> &'static str {
 }
 
 fn preset(p: &mut Profile, delay: Delay) {
-    let (bframes, lookahead, aq, level) = match delay {
-        Delay::Low => (0, 0, 0, 0),
-        Delay::Balanced => (2, 15, 2, 1),
-        Delay::MaxQuality => (3, 32, 3, 2),
-    };
-    let values = match p.backend {
-        Backend::Nvenc => ["p4", "p5", "p7"],
-        Backend::Amf | Backend::MediaFoundation | Backend::Vaapi => {
-            ["speed", "balanced", "quality"]
-        }
-        Backend::Auto | Backend::Qsv | Backend::X264 => ["veryfast", "fast", "medium"],
-    };
-    p.preset = values[level].into();
-    p.bframes = bframes;
-    p.lookahead_frames = lookahead;
-    p.aq_mode = aq;
-    p.multipass = delay == Delay::MaxQuality && p.backend == Backend::Nvenc;
+    p.apply_latency_preset(delay);
 }
 
 fn optional(ui: &mut Ui, title: &str, v: &mut Option<u32>, start: u32) {
@@ -186,6 +171,33 @@ fn profile(ui: &mut Ui, p: &mut Profile, devices: &Devices, delay: Delay, stream
 
 pub(super) fn editor(ui: &mut Ui, cfg: &mut AppConfig, devices: &Devices) {
     let enc = &mut cfg.encode;
+    let fps = cfg.project.fps;
+    let native = format!("{}p · Program", fps.fps_num());
+    let half = fps.fps_num() / 2;
+    if !enc.stream_fps_mode.supports(fps) {
+        enc.stream_fps_mode = Fps::ProjectNative;
+    }
+    field(ui, "Частота эфира", |ui| {
+        let decimate = format!("{half}p · Decimate");
+        let blend = format!("{half}p · GPU Blend");
+        let options = [
+            (Fps::ProjectNative, native.as_str()),
+            (Fps::HalfRateDecimate, decimate.as_str()),
+            (Fps::HalfRateBlend, blend.as_str()),
+        ];
+        let count = if Fps::HalfRateBlend.supports(fps) {
+            3
+        } else {
+            1
+        };
+        select(
+            ui,
+            "stream-fps",
+            &mut enc.stream_fps_mode,
+            &options[..count],
+        );
+        ui.colored_label(DIM, "После перезапуска");
+    });
     let prior = enc.latency_preset;
     field(ui, "Профиль задержки", |ui| {
         select(
@@ -196,6 +208,7 @@ pub(super) fn editor(ui: &mut Ui, cfg: &mut AppConfig, devices: &Devices) {
                 (Delay::Low, "Low"),
                 (Delay::Balanced, "Balanced"),
                 (Delay::MaxQuality, "MaxQuality"),
+                (Delay::SportsDetail, "Спорт · детализация"),
             ],
         );
         ui.label("AAC");
@@ -205,7 +218,9 @@ pub(super) fn editor(ui: &mut Ui, cfg: &mut AppConfig, devices: &Devices) {
                 .suffix(" kbps"),
         );
     });
-    if prior != enc.latency_preset {
+    if prior != enc.latency_preset && enc.latency_preset == Delay::SportsDetail {
+        enc.apply_sports_detail();
+    } else if prior != enc.latency_preset {
         preset(&mut enc.stream, enc.latency_preset);
         if let RecordingMode::Independent(p) = &mut enc.recording_mode {
             preset(p, enc.latency_preset);

@@ -1,6 +1,6 @@
 use super::{
     rate::{signature, Rate, Timeline},
-    remote::{Opening, Prepared, Remote},
+    remote::{Opening, Prepared, Remote, Replacements},
     video::RawVideo,
 };
 use crate::options::Candidate;
@@ -46,6 +46,9 @@ pub struct VideoEncoder {
     timeline: Timeline,
     previous: Option<i64>,
     flushed: bool,
+    // Rust drops fields in declaration order. Disconnect both active and
+    // pending channels before waiting for native codec destruction.
+    replacements: Replacements,
 }
 
 impl VideoEncoder {
@@ -71,6 +74,7 @@ impl VideoEncoder {
             timeline: Timeline::default(),
             previous: None,
             flushed: false,
+            replacements: Replacements::default(),
         })
     }
 
@@ -153,20 +157,23 @@ impl VideoEncoder {
             }
         }
         p.set_bitrate_kbps(kbps)?;
-        if kbps == self.bitrate_kbps() {
+        if *p == self.synced.profile {
             return Ok(());
         }
         if let Active::Local(raw) = &mut self.active {
-            // These wrappers read the public rate fields before each frame.
-            // QSV can invalidate the existing MFX session on a rejected
-            // VBV reset. It always goes through an isolated replacement.
-            if matches!(p.backend, VideoBackend::Nvenc | VideoBackend::X264) {
+            // libx264 freezes VBV when NAL HRD is signalled in SPS.
+            // Replace it at an IDR just like QSV, whose MFX session can
+            // become unusable after a rejected in-place buffer reset.
+            if p.backend == VideoBackend::Nvenc
+                || (p.backend == VideoBackend::X264 && p.rate_control == RateControl::Vbr)
+            {
                 raw.reconfigure(p)?;
                 self.trial = Some(next.profile);
                 return Ok(());
             }
         }
-        self.opening = Some(Opening::start(next, self.fps)?);
+        next.bound_peak(self.fps);
+        self.opening = Some(self.replacements.start(next, self.fps)?);
         Ok(())
     }
 
@@ -213,7 +220,7 @@ impl VideoEncoder {
         }
         let mut next = self.synced.clone();
         next.profile = trial;
-        match Opening::start(next, self.fps) {
+        match self.replacements.start(next, self.fps) {
             Ok(worker) => self.opening = Some(worker),
             Err(error) => self.rejected(&error),
         }
@@ -288,7 +295,7 @@ impl VideoEncoder {
             Some(false) => {
                 let mut next = self.synced.clone();
                 next.profile = p.clone();
-                match Opening::start(next, self.fps) {
+                match self.replacements.start(next, self.fps) {
                     Ok(opening) => self.opening = Some(opening),
                     Err(error) => self.rejected(&error),
                 }
@@ -369,15 +376,32 @@ mod tests {
 
     #[test]
     fn rejected_native_submission_retries_exact_frame_and_swaps_without_a_gap() {
+        // VBR still supports native x264 reconfiguration.
+        check_bitrate_transition(FrameRate::Fps60, true);
+    }
+
+    #[test]
+    fn x264_cbr_replaces_hrd_at_an_idr_and_preserves_half_rate_cfr() {
+        for fps in [FrameRate::Fps25, FrameRate::Fps30] {
+            check_bitrate_transition(fps, false);
+        }
+    }
+
+    fn check_bitrate_transition(fps: FrameRate, reject_native: bool) {
+        let duration = fps.pts_increment_90khz();
         let mut p = AppConfig::default().encode.stream;
         p.backend = VideoBackend::X264;
-        p.rate_control = RateControl::Cbr;
+        p.rate_control = if reject_native {
+            RateControl::Vbr
+        } else {
+            RateControl::Cbr
+        };
         p.preset = "ultrafast".into();
         p.aq_mode = 0;
         p.bframes = 0;
         p.lookahead_frames = 0;
         p.set_bitrate_kbps(8000).unwrap();
-        let mut encoder = VideoEncoder::new(&p, FrameRate::Fps60).unwrap();
+        let mut encoder = VideoEncoder::new(&p, fps).unwrap();
         let mut lease = FramePool::new("mock rejection", 1, 1920 * 1620)
             .try_acquire()
             .unwrap();
@@ -392,7 +416,7 @@ mod tests {
                 pixel_format: PixelFormat::Nv12,
                 color_matrix: ColorMatrix::Bt709,
                 color_range: ColorRange::Limited,
-                source_fps: Some(60.0),
+                source_fps: Some(f64::from(fps.fps_num())),
             },
             1,
             Pts90k(0),
@@ -408,33 +432,39 @@ mod tests {
                 buffer: crate::BufferRequest::Manual(5200),
             })
             .unwrap();
-        let Active::Local(raw) = &mut encoder.active else {
-            panic!("expected initial local codec")
-        };
-        raw.fail_next_submission = true;
-        frame.pts = Pts90k(1500);
-        encoder.encode(&frame, false, |p| packets.push(p)).unwrap();
+        let mut submitted = 1;
+        if reject_native {
+            let Active::Local(raw) = &mut encoder.active else {
+                panic!("expected initial local codec")
+            };
+            raw.fail_next_submission = true;
+            frame.pts = Pts90k(duration);
+            encoder.encode(&frame, false, |p| packets.push(p)).unwrap();
+            submitted += 1;
+        }
         assert_eq!(encoder.bitrate_kbps(), 8000);
         assert!(encoder.reconfig_pending());
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut submitted = 2;
         while encoder.reconfig_pending() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
-            frame.pts.0 += 1500;
+            frame.pts.0 += duration;
             encoder.encode(&frame, false, |p| packets.push(p)).unwrap();
             submitted += 1;
         }
         encoder.flush(|p| packets.push(p)).unwrap();
         assert_eq!(encoder.bitrate_kbps(), 4400);
-        assert!(encoder.synced.profile.manual_vbv);
-        assert_eq!(encoder.synced.profile.vbv_buffer_kbps, Some(5200));
+        if !reject_native {
+            assert!(encoder.synced.profile.manual_vbv);
+            assert_eq!(encoder.synced.profile.vbv_buffer_kbps, Some(5200));
+        }
         assert_eq!(encoder.reconfig_mode(), Some(BitrateReconfigMode::HotSwap));
         assert_eq!(packets.len(), submitted);
         for (i, p) in packets.iter().enumerate() {
             assert_eq!(p.sequence, i as u64);
             assert_eq!(p.pts, p.dts);
-            assert_eq!(p.pts.0, i64::try_from(i).unwrap() * 1500);
+            assert_eq!(p.pts.0, i64::try_from(i).unwrap() * duration);
+            assert_eq!(p.duration_90k, duration);
         }
         let first = packets.last().unwrap();
         assert!(first.is_keyframe && signature(&first.data).is_some());

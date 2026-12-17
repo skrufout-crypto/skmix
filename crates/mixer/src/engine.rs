@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use skmix_config::ProjectConfig;
+use skmix_config::{ProjectConfig, StreamFpsMode};
 use skmix_core::{
     ChannelId, ClockTick, ColorMatrix, ColorRange, FramePool, FrameRate, InputMetrics,
     InputReceiver, InputStatus, MediaError, MixerMetrics, PixelFormat, Pts90k, TelemetrySnapshot,
@@ -234,6 +234,37 @@ impl MixerEngine {
         })
     }
 
+    /// Configure the stream branch before the first tick. Native and decimate
+    /// share Program NV12. The encoder selects the even ticks for decimation.
+    ///
+    /// # Errors
+    /// Rejects an invalid project rate, changes after startup, or unavailable
+    /// GPU blending. Never silently substitute decimation for blending.
+    pub fn with_stream_fps_mode(mut self, mode: StreamFpsMode) -> Result<Self, MediaError> {
+        if self.last_job.is_some() || self.pending != 0 {
+            return Err(MediaError::InvalidConfig(
+                "configure stream cadence before rendering".into(),
+            ));
+        }
+        if !mode.supports(self.fps) {
+            return Err(MediaError::InvalidConfig(
+                "half-rate streaming requires a 50p or 60p project".into(),
+            ));
+        }
+        let blend = mode == StreamFpsMode::HalfRateBlend;
+        match &mut self.backend {
+            Backend::Cpu(_) if blend => {
+                return Err(MediaError::InvalidConfig(
+                    "HalfRateBlend requires the GPU mixer, use HalfRateDecimate on CPU".into(),
+                ));
+            }
+            Backend::Cpu(_) => {}
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(gpu) => gpu.set_blend(blend, self.pools.nv12.stats().capacity)?,
+        }
+        Ok(self)
+    }
+
     pub fn cut(&mut self, channel: ChannelId) {
         self.program = channel;
     }
@@ -408,11 +439,11 @@ impl MixerEngine {
         nv12: bool,
     ) -> Result<(), MediaError> {
         let start = Instant::now();
-        for index in 0..6 {
+        for index in 0_u32..6 {
             let time = Instant::now();
             let tick = ClockTick {
-                frame_index: index,
-                pts: Pts90k(0),
+                frame_index: u64::from(index),
+                pts: Pts90k(i64::from(index) * self.fps.pts_increment_90khz()),
                 scheduled_instant: time,
                 target_instant: time,
                 actual_instant: time,

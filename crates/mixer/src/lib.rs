@@ -51,12 +51,39 @@ impl RenderJob {
             index
         }
     }
+
+    fn wrap(
+        self,
+        buf: skmix_core::PooledBuffer,
+        pixel_format: PixelFormat,
+    ) -> Result<VideoFrame, MediaError> {
+        let format = VideoFormat {
+            width: WIDTH,
+            height: HEIGHT,
+            pixel_format,
+            color_matrix: ColorMatrix::Bt709,
+            color_range: ColorRange::Limited,
+            source_fps: Some(f64::from(self.fps.fps_num())),
+        };
+        VideoFrame::new(
+            buf.into_shared(),
+            format,
+            BUFFER_ALIGNMENT,
+            self.pts,
+            self.instant,
+            self.sequence,
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct ProgramFrame {
     pub job: RenderJob,
+    /// Full-rate Program for recording, raw outputs and native/decimate encoding.
     pub nv12: VideoFrame,
+    /// Only for GPU blend. Arrives with the second tick of a complete pair,
+    /// stamped with the first tick's PTS and the half-rate sequence number.
+    pub stream_nv12: Option<VideoFrame>,
     pub uyvy: Option<VideoFrame>,
     pub gpu_ns: Option<u64>,
 }
@@ -113,28 +140,13 @@ impl ProgramPools {
             &mut yuv.as_mut_slice()[..NV12_BYTES],
             packed.as_mut().map(|p| &mut p.as_mut_slice()[..UYVY_BYTES]),
         );
-        let wrap = |buf: skmix_core::PooledBuffer, pixel_format| {
-            let format = VideoFormat {
-                width: WIDTH,
-                height: HEIGHT,
-                pixel_format,
-                color_matrix: ColorMatrix::Bt709,
-                color_range: ColorRange::Limited,
-                source_fps: Some(f64::from(job.fps.fps_num())),
-            };
-            VideoFrame::new(
-                buf.into_shared(),
-                format,
-                BUFFER_ALIGNMENT,
-                job.pts,
-                job.instant,
-                job.sequence,
-            )
-        };
         Ok(ProgramFrame {
             job,
-            nv12: wrap(yuv, PixelFormat::Nv12)?,
-            uyvy: packed.map(|p| wrap(p, PixelFormat::Uyvy422)).transpose()?,
+            nv12: job.wrap(yuv, PixelFormat::Nv12)?,
+            stream_nv12: None,
+            uyvy: packed
+                .map(|p| job.wrap(p, PixelFormat::Uyvy422))
+                .transpose()?,
             gpu_ns,
         })
     }

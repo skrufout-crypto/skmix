@@ -1,6 +1,7 @@
 //! Shared, off-screen compute backend. Device handles and 1080p surfaces are
 //! stable throughout a session. A cut selects a binding, never a texture copy.
 
+mod blend;
 mod processing;
 #[cfg(test)]
 mod tests;
@@ -12,6 +13,7 @@ use skmix_core::{MediaError, VideoFrame};
 use wgpu::{Adapter, Backends, BufferUsages as Usage, Device, Queue, TextureView};
 
 use crate::{ProgramFrame, ProgramPools, RenderJob, SLATE};
+use blend::Blend;
 use processing::{Pipelines, Surface};
 use transfer::{buffer, Readback, Timer, PACKED_BYTES, RING};
 
@@ -42,6 +44,7 @@ pub struct GpuBackend {
     pipelines: Pipelines,
     surfaces: [Surface; SLATE + 1],
     packed: wgpu::Buffer,
+    blend: Option<Blend>,
     timer: Option<Timer>,
     readbacks: [Readback; RING],
     first: usize,
@@ -112,7 +115,7 @@ impl GpuBackend {
         );
         let surfaces = std::array::from_fn(|_| Surface::new(&device, &pipelines, &packed));
         let timer = Timer::new(&device, &queue);
-        let readbacks = std::array::from_fn(|_| Readback::new(&device));
+        let readbacks = std::array::from_fn(|_| Readback::new(&device, false));
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             return Err(MediaError::Fatal(error.to_string()));
         }
@@ -126,11 +129,27 @@ impl GpuBackend {
             pipelines,
             surfaces,
             packed,
+            blend: None,
             timer,
             readbacks,
             first: 0,
             pending: 0,
         })
+    }
+
+    pub(super) fn set_blend(&mut self, enabled: bool, capacity: usize) -> Result<(), MediaError> {
+        if enabled == self.blend.is_some() {
+            return Ok(());
+        }
+        debug_assert_eq!(self.pending, 0);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.blend =
+            enabled.then(|| Blend::new(&self.device, &self.pipelines, &self.surfaces, capacity));
+        self.readbacks = std::array::from_fn(|_| Readback::new(&self.device, enabled));
+        if let Some(error) = pollster::block_on(self.device.pop_error_scope()) {
+            return Err(MediaError::Fatal(error.to_string()));
+        }
+        Ok(())
     }
 
     /// Copy a changed input into the mapped page owned by the next submission.
@@ -197,7 +216,7 @@ impl GpuBackend {
         for surface in &self.surfaces {
             surface.transfer(&mut encoder, index);
         }
-        {
+        let stream = {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("unpack, Lanczos3, program"),
                 timestamp_writes: if readback {
@@ -211,11 +230,22 @@ impl GpuBackend {
             }
             if readback {
                 self.surfaces[job.source()].pack(&mut pass, &self.pipelines, job.uyvy);
+                self.blend
+                    .as_mut()
+                    .and_then(|b| b.record(&mut pass, &self.pipelines, job))
+            } else {
+                None
             }
-        }
+        };
         let slot = &mut self.readbacks[index % RING];
         if readback {
-            slot.copy(&mut encoder, &self.packed, self.timer.as_ref(), job.uyvy);
+            slot.copy(
+                &mut encoder,
+                &self.packed,
+                self.timer.as_ref(),
+                job.uyvy,
+                stream,
+            );
         }
         self.queue.submit([encoder.finish()]);
         for surface in &mut self.surfaces {

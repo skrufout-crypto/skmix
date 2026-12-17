@@ -94,7 +94,8 @@ impl Program {
         seconds: Option<u64>,
         #[cfg(feature = "ffmpeg")] output: outputs::live::ProgramSink,
     ) -> Result<Self, MediaError> {
-        let engine = MixerEngine::new(&config.project, choice, pools.program.clone(), false)?;
+        let engine = MixerEngine::new(&config.project, choice, pools.program.clone(), false)?
+            .with_stream_fps_mode(config.encode.stream_fps_mode)?;
         #[cfg(feature = "gpu")]
         let cpu = engine.initial_views().is_none();
         #[cfg(feature = "gui")]

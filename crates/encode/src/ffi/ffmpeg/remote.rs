@@ -4,7 +4,10 @@ use super::video::RawVideo;
 use crate::options::Candidate;
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 use skmix_core::{EncodedPacket, FrameRate, MediaError, VideoFrame};
-use std::time::{Duration, Instant};
+use std::{
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 type Batch = Vec<EncodedPacket>;
 struct Work {
@@ -55,10 +58,28 @@ pub(super) struct Opening {
     began: Instant,
 }
 
-impl Opening {
-    pub fn start(candidate: Candidate, fps: FrameRate) -> Result<Self, MediaError> {
+/// A successful final reply only transfers packets. Codec destruction and
+/// native worker shutdown still run on the replacement thread. Keep the
+/// joins with the video owner even for rejected or cancelled candidates.
+#[derive(Default)]
+pub(super) struct Replacements(Vec<JoinHandle<()>>);
+
+impl Replacements {
+    fn join(worker: JoinHandle<()>) {
+        if worker.join().is_err() {
+            tracing::error!("H.264 replacement thread panicked");
+        }
+    }
+
+    pub fn start(&mut self, candidate: Candidate, fps: FrameRate) -> Result<Opening, MediaError> {
+        // Never block a running stream waiting for a retired device.
+        for i in (0..self.0.len()).rev() {
+            if self.0[i].is_finished() {
+                Self::join(self.0.swap_remove(i));
+            }
+        }
         let (ready, response) = bounded(1);
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("h264-replacement".into())
             .spawn(move || {
                 let mut raw = match RawVideo::open(candidate, fps) {
@@ -92,12 +113,23 @@ impl Opening {
                     }
                 }
             })?;
-        Ok(Self {
+        self.0.push(worker);
+        Ok(Opening {
             response,
             began: Instant::now(),
         })
     }
+}
 
+impl Drop for Replacements {
+    fn drop(&mut self) {
+        for worker in self.0.drain(..) {
+            Self::join(worker);
+        }
+    }
+}
+
+impl Opening {
     pub fn poll(&self) -> Option<Result<Prepared, MediaError>> {
         match self.response.try_recv() {
             Ok(answer) => Some(answer),

@@ -49,7 +49,7 @@ fn rates(ctx: &mut av::AVCodecContext, p: &VideoEncodeProfile) -> Result<(), Med
 
 impl RawVideo {
     pub fn new(p: &VideoEncodeProfile, fps: FrameRate) -> Result<Self, MediaError> {
-        negotiate(p, |candidate| Self::open(candidate, fps))
+        negotiate(p, fps, |candidate| Self::open(candidate, fps))
     }
 
     pub fn open(mut candidate: Candidate, fps: FrameRate) -> Result<Self, MediaError> {

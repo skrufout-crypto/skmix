@@ -63,12 +63,27 @@ impl Vui {
                 (c"transfer_characteristics", 1),
                 (c"matrix_coefficients", 1),
                 (c"video_full_range_flag", 0),
+                (c"fixed_frame_rate_flag", 1),
             ] {
                 check(
                     av::av_opt_set_int((*raw).private, name.as_ptr(), value, 0),
                     "setting BT.709 VUI",
                 )?;
             }
+            // H.264 VUI counts two ticks per progressive frame. Derive
+            // timing from this codec's rate, never from the Program clock.
+            check(
+                av::av_opt_set_q(
+                    (*raw).private,
+                    c"tick_rate".as_ptr(),
+                    av::AVRational {
+                        num: 2 * ctx.framerate.num,
+                        den: ctx.framerate.den,
+                    },
+                    0,
+                ),
+                "setting H.264 frame timing",
+            )?;
             check(av_bsf_init(raw), "initializing BT.709 VUI")?;
             let output = &*(*raw).output;
             let size = usize::try_from(output.extradata_size)

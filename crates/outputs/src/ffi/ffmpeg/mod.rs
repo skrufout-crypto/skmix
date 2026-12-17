@@ -7,12 +7,13 @@ use std::{
     fs::File,
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Once,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+use crate::rtmp_transport::{Bridge, Endpoint};
 use encode::CodecConfig;
 use ffmpeg_sys_next as av;
 use skmix_config::{RecordingContainer, RtmpOutputConfig};
@@ -207,7 +208,9 @@ pub(crate) struct Muxer {
     buffers: PacketPools,
     deadline: Arc<Deadline>,
     custom: Option<Avio>,
+    bridge: Option<Bridge>,
     active: bool,
+    pub(crate) write_us: Option<u64>,
 }
 
 impl Muxer {
@@ -246,7 +249,9 @@ impl Muxer {
             buffers: PacketPools::new(),
             deadline,
             custom: None,
+            bridge: None,
             active: false,
+            write_us: None,
         };
         if packet.is_null() {
             return Err(MediaError::PoolExhausted);
@@ -271,12 +276,27 @@ impl Muxer {
         config: &RtmpOutputConfig,
         codec: &CodecConfig,
         cancel: Arc<AtomicBool>,
+        trace: &crate::rtmp_trace::Trace,
+        rate: Arc<AtomicU32>,
+        drain: Arc<AtomicBool>,
     ) -> Result<Self, MediaError> {
-        let timeout = config.rw_timeout_ms.max(1);
-        let mux = Self::new(Format::Flv, codec, cancel, timeout)?;
+        let timeout = config.rw_timeout_ms.max(8000);
+        let mut mux = Self::new(Format::Flv, codec, cancel, timeout)?;
+        let endpoint = Endpoint::parse(&config.url)?;
+        trace.opening(timeout);
+        let bridge = Bridge::start(
+            &endpoint,
+            Duration::from_millis(timeout),
+            rate,
+            codec.audio_kbps,
+            trace.clone(),
+            drain,
+        )?;
+        let local = endpoint.local(bridge.port);
+        mux.bridge = Some(bridge);
         let url = CString::new(format!(
             "{}/{}",
-            config.url.trim_end_matches('/'),
+            local,
             config.stream_key.expose_secret().trim_start_matches('/')
         ))
         .map_err(|_| MediaError::InvalidConfig("invalid RTMP endpoint".into()))?;
@@ -284,7 +304,14 @@ impl Muxer {
             .map_err(|_| MediaError::SizeOverflow)?;
         let mut options = Options::new();
         options.set(c"rw_timeout", &micros)?;
-        if config.url.starts_with("rtmps://") {
+        let tc_url = CString::new(endpoint.tc_url())
+            .map_err(|_| MediaError::InvalidConfig("invalid RTMP endpoint".into()))?;
+        options.set(c"rtmp_tcurl", &tc_url)?;
+        options.set(c"send_buffer_size", c"65536")?;
+        if let Some(host) = endpoint.verify_host() {
+            let host = CString::new(host)
+                .map_err(|_| MediaError::InvalidConfig("invalid TLS host".into()))?;
+            options.set(c"verifyhost", &host)?;
             options.set(c"tls_verify", c"1")?;
             if let Some(bundle) = std::env::var_os("SKMIX_RTMPS_CA_FILE") {
                 let path = bundle
@@ -365,6 +392,7 @@ impl Muxer {
     }
 
     pub(crate) fn write(&mut self, packet: &EncodedPacket, origin: i64) -> Result<(), MediaError> {
+        self.write_us = None;
         let size = i32::try_from(packet.data.len()).map_err(|_| MediaError::SizeOverflow)?;
         if size >= i32::MAX - av::AV_INPUT_BUFFER_PADDING_SIZE {
             return Err(MediaError::SizeOverflow);
@@ -411,7 +439,11 @@ impl Muxer {
             }
             let base = (**(*self.ctx).streams.add(index)).time_base;
             av::av_packet_rescale_ts(self.packet, CLOCK, base);
-            check(av::av_interleaved_write_frame(self.ctx, self.packet))?;
+            let started = self.custom.is_none().then(Instant::now);
+            let result = av::av_interleaved_write_frame(self.ctx, self.packet);
+            self.write_us =
+                started.map(|t| u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX));
+            check(result)?;
             check((*(*self.ctx).pb).error)
         }
     }
@@ -432,8 +464,16 @@ impl Muxer {
         self.deadline.arm();
         // SAFETY: Exactly one trailer follows a successful header and drains
         // the interleaver before closing the AVIO context.
-        check(unsafe { av::av_write_trailer(self.ctx) })?;
-        self.flush()?;
+        let written = check(unsafe { av::av_write_trailer(self.ctx) }).and_then(|()| self.flush());
+        if let Some(bridge) = self.bridge.take() {
+            // SAFETY: RTMP uses protocol AVIO. Close exactly once after the
+            // trailer, nulling pb before Drop and signalling EOF to the relay.
+            let closed = check(unsafe { av::avio_closep(&raw mut (*self.ctx).pb) });
+            written?;
+            closed?;
+            return bridge.finish();
+        }
+        written?;
         match self.custom.as_mut().map(Avio::sink) {
             Some(Sink::File(file)) => file.sync_data().map_err(Into::into),
             _ => Ok(()),
@@ -443,6 +483,11 @@ impl Muxer {
 
 impl Drop for Muxer {
     fn drop(&mut self) {
+        if self.deadline.cancel.load(Ordering::Acquire) {
+            if let Some(bridge) = &self.bridge {
+                bridge.abort();
+            }
+        }
         let _ = self.finish();
         // SAFETY: Only protocol AVIO is owned by avio_closep. The custom
         // guard and interrupt state outlive the format context. Packet and

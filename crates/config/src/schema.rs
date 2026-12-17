@@ -170,8 +170,41 @@ pub enum AudioSource {
 #[serde(from = "WireEncode")]
 pub struct EncodeConfig {
     pub latency_preset: LatencyPreset,
+    #[serde(skip_serializing_if = "StreamFpsMode::is_native")]
+    pub stream_fps_mode: StreamFpsMode,
     pub stream: VideoEncodeProfile,
     pub recording_mode: RecordingMode,
+}
+
+/// Applies only to the shared stream encoder (including `SameAsStream`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamFpsMode {
+    #[default]
+    ProjectNative,
+    HalfRateDecimate,
+    HalfRateBlend,
+}
+
+impl StreamFpsMode {
+    #[must_use]
+    pub const fn is_native(&self) -> bool {
+        matches!(self, Self::ProjectNative)
+    }
+
+    #[must_use]
+    pub const fn supports(self, project: FrameRate) -> bool {
+        self.is_native() || matches!(project, FrameRate::Fps50 | FrameRate::Fps60)
+    }
+
+    /// Invalid half-rate combinations are rejected during validation.
+    #[must_use]
+    pub const fn output_fps(self, project: FrameRate) -> FrameRate {
+        match (self, project) {
+            (Self::ProjectNative, _) => project,
+            (_, FrameRate::Fps50 | FrameRate::Fps25) => FrameRate::Fps25,
+            (_, FrameRate::Fps60 | FrameRate::Fps30) => FrameRate::Fps30,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +212,7 @@ pub enum LatencyPreset {
     Low,
     Balanced,
     MaxQuality,
+    SportsDetail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +269,8 @@ pub enum RecordingMode {
 #[serde(deny_unknown_fields)]
 struct WireEncode {
     latency_preset: LatencyPreset,
+    #[serde(default)]
+    stream_fps_mode: StreamFpsMode,
     stream: WireProfile,
     recording_mode: WireRecording,
 }
@@ -265,14 +301,19 @@ struct WireProfile {
     multipass: Option<bool>,
 }
 
-impl WireProfile {
-    fn resolve(self, latency: LatencyPreset) -> VideoEncodeProfile {
-        let (bframes, lookahead, aq, level) = match latency {
-            LatencyPreset::Low => (0, 0, 0, 0),
-            LatencyPreset::Balanced => (2, 15, 2, 1),
-            LatencyPreset::MaxQuality => (3, 32, 3, 2),
+impl LatencyPreset {
+    fn defaults(self, backend: VideoBackend) -> (u8, u16, u8, &'static str, bool) {
+        let (bframes, lookahead, aq, level) = match self {
+            Self::Low => (0, 0, 0, 0),
+            Self::Balanced => (2, 15, 2, 1),
+            // NV_ENC_RC_PARAMS limits depth to 31 minus the B-frame count.
+            Self::SportsDetail if matches!(backend, VideoBackend::Nvenc | VideoBackend::Auto) => {
+                (3, 28, 3, 2)
+            }
+            Self::MaxQuality | Self::SportsDetail => (3, 32, 3, 2),
         };
-        let presets = match self.backend {
+        let presets = match backend {
+            VideoBackend::Auto if self == Self::SportsDetail => ["p4", "p5", "p7"],
             VideoBackend::Nvenc => ["p4", "p5", "p7"],
             VideoBackend::Auto | VideoBackend::X264 | VideoBackend::Qsv => {
                 ["veryfast", "fast", "medium"]
@@ -281,6 +322,14 @@ impl WireProfile {
                 ["speed", "balanced", "quality"]
             }
         };
+        let preset = presets[level];
+        (bframes, lookahead, aq, preset, preset == "p7")
+    }
+}
+
+impl WireProfile {
+    fn resolve(self, latency: LatencyPreset) -> VideoEncodeProfile {
+        let (bframes, lookahead, aq, preset, multipass) = latency.defaults(self.backend);
         let mut profile = VideoEncodeProfile {
             backend: self.backend,
             rate_control: self.rate_control,
@@ -292,11 +341,9 @@ impl WireProfile {
             keyint_sec: self.keyint_sec,
             bframes: self.bframes.unwrap_or(bframes),
             lookahead_frames: self.lookahead_frames.unwrap_or(lookahead),
-            preset: self.preset.unwrap_or_else(|| presets[level].into()),
+            preset: self.preset.unwrap_or_else(|| preset.into()),
             aq_mode: self.aq_mode.unwrap_or(aq),
-            multipass: self
-                .multipass
-                .unwrap_or(level == 2 && self.backend == VideoBackend::Nvenc),
+            multipass: self.multipass.unwrap_or(multipass),
         };
         profile.normalize_cbr();
         profile
@@ -308,6 +355,7 @@ impl From<WireEncode> for EncodeConfig {
         let latency_preset = raw.latency_preset;
         Self {
             latency_preset,
+            stream_fps_mode: raw.stream_fps_mode,
             stream: raw.stream.resolve(latency_preset),
             recording_mode: match raw.recording_mode {
                 WireRecording::SameAsStream => RecordingMode::SameAsStream,
@@ -316,6 +364,35 @@ impl From<WireEncode> for EncodeConfig {
                 }
             },
         }
+    }
+}
+
+impl VideoEncodeProfile {
+    /// Apply a UI selection. File loading instead preserves explicit values
+    /// and uses the same defaults only for omitted quality settings.
+    pub fn apply_latency_preset(&mut self, latency: LatencyPreset) {
+        let (bframes, lookahead, aq, preset, multipass) = latency.defaults(self.backend);
+        self.bframes = bframes;
+        self.lookahead_frames = lookahead;
+        self.aq_mode = aq;
+        self.preset = preset.into();
+        self.multipass = multipass;
+        if latency == LatencyPreset::SportsDetail {
+            self.rate_control = RateControl::Cbr;
+            self.manual_vbv = false;
+            self.crf = None;
+            self.keyint_sec = 2;
+            self.normalize_cbr();
+        }
+    }
+}
+
+impl EncodeConfig {
+    /// Apply a complete broadcast profile without altering the selected
+    /// backend, bitrate, frame-rate mode or independent recording settings.
+    pub fn apply_sports_detail(&mut self) {
+        self.latency_preset = LatencyPreset::SportsDetail;
+        self.stream.apply_latency_preset(self.latency_preset);
     }
 }
 
@@ -468,6 +545,7 @@ impl AppConfig {
             audio: AudioConfig::default(),
             encode: EncodeConfig {
                 latency_preset: LatencyPreset::MaxQuality,
+                stream_fps_mode: StreamFpsMode::ProjectNative,
                 stream: sports_profile(12_000),
                 recording_mode: RecordingMode::Independent(sports_profile(25_000)),
             },

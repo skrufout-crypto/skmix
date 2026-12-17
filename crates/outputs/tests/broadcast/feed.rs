@@ -241,6 +241,7 @@ impl Feed {
             self.video(ProgramFrame {
                 job,
                 nv12,
+                stream_nv12: None,
                 uyvy: None,
                 gpu_ns: None,
             });

@@ -202,6 +202,7 @@ struct Session {
     channels: Channels,
     cfg: AppConfig,
     launched: skmix_config::ProjectConfig,
+    stream_mode: skmix_config::StreamFpsMode,
     options: Launch,
     save_at: Option<Instant>,
     monitor: Monitor,
@@ -295,6 +296,7 @@ impl Session {
                 rates: [None, None],
                 channels,
                 launched: cfg.project.clone(),
+                stream_mode: cfg.encode.stream_fps_mode,
                 cfg,
                 options,
                 save_at: None,
@@ -378,11 +380,11 @@ impl Session {
             self.accept(req);
         }
         let started = Instant::now();
-        let mut result = self.program.stop();
-        result = result.and(self.channels.stop());
+        let mut result = shutdown_step("program.stop", || self.program.stop());
+        result = result.and(shutdown_step("channels.stop", || self.channels.stop()));
         #[cfg(feature = "ffmpeg")]
         {
-            result = result.and(self.broadcast.stop());
+            result = result.and(shutdown_step("broadcast.stop", || self.broadcast.stop()));
         }
         let ticks = self.publish(true);
         let (in_use, failures) = self.channels.pools.counts();
@@ -395,7 +397,7 @@ impl Session {
         if self.save_at.is_some() && !self.persist() {
             result = result.and(Err(MediaError::Fatal("session save failed".into())));
         }
-        result = result.and(self.monitor.end(summary));
+        result = result.and(shutdown_step("monitor.end", || self.monitor.end(summary)));
         #[cfg(feature = "gui")]
         if let Some(worker) = self.discovery.take() {
             let _ = worker.join();
@@ -442,7 +444,28 @@ impl Session {
             next.outputs[OutputId::Hdmi.index()].0 = OutputStatus::Running;
         }
         if !self.options.graphical {
+            let failed_before = self.headless_error;
             self.headless_error |= output_failure(&self.cfg, &next, service_failed);
+            // A rejected Publish may reconnect right up to teardown. A clean
+            // worker cancellation is not a successful headless transmission.
+            #[cfg(feature = "ffmpeg")]
+            if final_sample {
+                for id in [OutputId::Rtmp1, OutputId::Rtmp2] {
+                    if self.cfg.outputs.enabled(id) && next.outputs[id.index()].1.packets_sent == 0
+                    {
+                        self.headless_error = true;
+                        tracing::warn!(output = ?id, "no RTMP packets sent before shutdown");
+                    }
+                }
+            }
+            if self.headless_error && !failed_before {
+                tracing::warn!(
+                    ticks = next.clock.ticks,
+                    service_failed,
+                    final_sample,
+                    "headless output failure latched"
+                );
+            }
         }
         let ticks = next.clock.ticks;
         self.monitor.sample(
@@ -635,6 +658,9 @@ impl Session {
     fn configure_live(&mut self, config: &AppConfig) -> Result<(), MediaError> {
         let mut live = config.clone();
         live.project.clone_from(&self.launched);
+        // The mixer and encoders must agree on the same pair phase throughout
+        // this session, including output restarts after a saved profile edit.
+        live.encode.stream_fps_mode = self.stream_mode;
         self.broadcast.configure(&live)
     }
 
@@ -698,9 +724,10 @@ impl Session {
         }
         self.state.lock().notice = Some(
             if self.launched != next.project
+                || self.stream_mode != next.encode.stream_fps_mode
                 || next.audio.external_device_name != old.audio.external_device_name
             {
-                "Параметры проекта и устройство ввода вступят в силу при перезапуске"
+                "Проект, частота эфира и устройство ввода изменятся после перезапуска"
             } else {
                 "Настройки применены"
             },
@@ -726,6 +753,22 @@ fn persist_session(cfg: &AppConfig, path: Option<&Path>, due: &mut Option<Instan
     let failed = path.is_some_and(|p| save_atomic(p, cfg).is_err());
     *due = failed.then(|| Instant::now() + Duration::from_secs(1));
     !failed
+}
+
+fn shutdown_step(
+    component: &'static str,
+    action: impl FnOnce() -> Result<(), MediaError>,
+) -> Result<(), MediaError> {
+    let start = Instant::now();
+    let result = action();
+    tracing::info!(
+        component,
+        elapsed_us = start.elapsed().as_micros(),
+        ok = result.is_ok(),
+        timed_out = matches!(&result, Err(MediaError::Timeout)),
+        "shutdown step"
+    );
+    result
 }
 
 fn output_failure(cfg: &AppConfig, snapshot: &TelemetrySnapshot, service_failed: bool) -> bool {

@@ -283,7 +283,20 @@ fn main() -> ExitCode {
         eprintln!("Cannot initialize crash diagnostics");
         return ExitCode::FAILURE;
     }
-    match run(&cli, quit) {
+    let result = run(&cli, quit);
+    // Keep the process alive for TCP's final half-close after the media and
+    // GUI workers have stopped. Late RTMP acknowledgements can otherwise
+    // reset an outstanding WinSock send buffer even after shutdown(SD_SEND).
+    #[cfg(feature = "ffmpeg")]
+    let result = {
+        let completion = outputs::wait_for_rtmp_completion();
+        result.and(if completion.is_success() {
+            Ok(())
+        } else {
+            Err("RTMP final delivery could not be confirmed".into())
+        })
+    };
+    match result {
         Ok(()) if skmix_platform::failed() => ExitCode::FAILURE,
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

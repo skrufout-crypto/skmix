@@ -99,3 +99,4 @@ include/
 !/native/decklink_shim/decklink_shim.h
 !/native/aja_shim/aja_shim.h
 !/native/skmix_sdi.h
+__pycache__/

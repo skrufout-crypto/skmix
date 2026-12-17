@@ -79,8 +79,13 @@ def prepare(stage, binary):
     runner = "run_field_test.ps1" if WINDOWS else "run_field_test.sh"
     put(PACK / platform / runner, stage / runner)
     put(ROOT / "docs" / "user_guide.md", stage / "user_guide.md")
+    for script in ("compare_quality.ps1", "compare_with_vmix.ps1"):
+        put(ROOT / "scripts" / script, stage / script)
+    put(ROOT / "docs" / "stream_fps.md", stage / "stream_fps.md")
+    put(ROOT / "docs" / "rtmp_wan.md", stage / "rtmp_wan.md")
     if WINDOWS:
         put(binary, stage / "skmix.exe")
+        put(PACK / "windows" / "run_rtmp_direct.ps1", stage / "run_rtmp_direct.ps1")
     else:
         (stage / "bin").mkdir()
         put(binary, stage / "bin/skmix")

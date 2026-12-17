@@ -157,6 +157,11 @@ impl AppConfig {
                 -6.0,
             );
         }
+        checks.require(
+            self.encode.stream_fps_mode.supports(self.project.fps),
+            "encode.stream_fps_mode",
+            "half-rate streaming requires a 50p or 60p project",
+        );
         checks.profile("encode.stream", &self.encode.stream);
         if let RecordingMode::Independent(profile) = &self.encode.recording_mode {
             checks.profile("encode.recording_mode.Independent", profile);

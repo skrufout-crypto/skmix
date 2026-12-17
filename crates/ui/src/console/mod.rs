@@ -25,6 +25,7 @@ pub(crate) struct Console {
     /// Connection parameters pinned at Start. The session can already
     /// describe the next connection while the previous one is on air.
     started: OutputsConfig,
+    stream_mode: skmix_config::StreamFpsMode,
     pub monitors: Vec<HdmiMonitor>,
     pub adapter_name: String,
     pub actions: Vec<Action>,
@@ -42,6 +43,7 @@ impl Console {
     pub fn new(config: AppConfig) -> Self {
         Self {
             started: config.outputs.clone(),
+            stream_mode: config.encode.stream_fps_mode,
             config,
             monitors: Vec::new(),
             adapter_name: String::new(),
@@ -251,11 +253,17 @@ impl Console {
         let bar = cell(x + 93., y + 13., 1., 22.);
         ui.painter().rect_filled(bar, 0, BORDER);
         let snap = &frame.snapshot;
-        let mode = format!(
-            "1080p{}     /     BT.709     /     48 kHz",
-            snap.clock.fps.fps_num()
-        );
-        left(ui, cell(x + 110., y, 264., 48.), mode, 15., DIM);
+        let stream = self.stream_mode.output_fps(snap.clock.fps).fps_num();
+        let label = match self.stream_mode {
+            skmix_config::StreamFpsMode::ProjectNative => "Эфир",
+            skmix_config::StreamFpsMode::HalfRateDecimate => "Decimate",
+            skmix_config::StreamFpsMode::HalfRateBlend => "GPU Blend",
+        };
+        let mode = format!("1080p{}   /   {label} {stream}p", snap.clock.fps.fps_num());
+        let area = cell(x + 110., y, 264., 48.);
+        left(ui, area, mode, 15., DIM);
+        ui.interact(area, ui.id().with("stream-mode"), egui::Sense::hover())
+            .on_hover_text("Program и поток H.264 · BT.709 · 48 кГц");
         if let Some((message, _)) = self
             .notice
             .as_ref()

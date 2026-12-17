@@ -33,7 +33,7 @@ fn texture(device: &Device, width: u32, height: u32) -> wgpu::Texture {
     })
 }
 
-fn surface(device: &Device, width: u32, height: u32) -> TextureView {
+pub(super) fn surface(device: &Device, width: u32, height: u32) -> TextureView {
     texture(device, width, height).create_view(&wgpu::TextureViewDescriptor::default())
 }
 
@@ -56,7 +56,7 @@ pub(super) struct Pipelines {
     decode: ComputePipeline,
     horizontal: ComputePipeline,
     vertical: ComputePipeline,
-    pack: [ComputePipeline; 2],
+    pub(super) pack: [ComputePipeline; 2],
 }
 
 impl Pipelines {
@@ -97,7 +97,7 @@ pub(super) fn bindings<const N: usize>(
     })
 }
 
-fn dispatch(
+pub(super) fn dispatch(
     pass: &mut ComputePass<'_>,
     program: &ComputePipeline,
     group: &BindGroup,

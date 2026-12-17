@@ -36,6 +36,28 @@ mod bus;
 const PACKET_SLOTS: usize = 180;
 const STOP_BUDGET: Duration = Duration::from_millis(485);
 
+fn stop_step(
+    component: &'static str,
+    output: Option<OutputId>,
+    deadline: Instant,
+    action: impl FnOnce() -> Result<(), MediaError>,
+) -> Result<(), MediaError> {
+    let start = Instant::now();
+    let result = action();
+    let end = Instant::now();
+    tracing::info!(
+        component,
+        ?output,
+        budget_us = deadline.saturating_duration_since(start).as_micros(),
+        elapsed_us = end.duration_since(start).as_micros(),
+        remaining_us = deadline.saturating_duration_since(end).as_micros(),
+        ok = result.is_ok(),
+        timed_out = matches!(&result, Err(MediaError::Timeout)),
+        "broadcast shutdown step"
+    );
+    result
+}
+
 /// Only this half runs in the hot path. Pairing of raw tracks is shared
 /// across all uncompressed consumers, separately from the packet encoder.
 pub struct ProgramSink {
@@ -75,7 +97,9 @@ impl MixerSink for ProgramSink {
     }
 
     fn video(&mut self, frame: ProgramFrame) {
-        let _ = self.encoder.try_video(&frame.nv12);
+        let _ = self
+            .encoder
+            .try_video_pair(&frame.nv12, frame.stream_nv12.as_ref());
         #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
         self.raw.video(frame.uyvy);
     }
@@ -270,11 +294,11 @@ impl Broadcast {
         if worker.is_some() {
             return Ok(());
         }
-        // Absorb short filesystem stalls without increasing network latency.
-        let queue = BoundedPacketQueue::new(if id == OutputId::Recorder {
-            512
-        } else {
-            PACKET_SLOTS
+        // Headroom, not a preroll. Four seconds of 60p + 48 kHz AAC take
+        // 428 packets. Never add that delay to SRT's low-latency path.
+        let queue = BoundedPacketQueue::new(match id {
+            OutputId::Recorder | OutputId::Rtmp1 | OutputId::Rtmp2 => 512,
+            _ => PACKET_SLOTS,
         });
         let codec = self
             .encoders
@@ -417,6 +441,7 @@ impl Broadcast {
         let mut network_idr = None;
         for id in OutputId::ALL.into_iter().take(4) {
             if let Some(w) = &self.workers[id.index()] {
+                w.set_rtmp_bitrate_kbps(stats.stream.target_kbps);
                 if w.take_keyframe_request() && id != OutputId::Recorder {
                     network_idr = Some(id);
                 }
@@ -479,7 +504,9 @@ impl Broadcast {
         let Some(mut out) = self.workers[id.index()].take() else {
             return Ok(());
         };
-        let result = out.stop_until(deadline);
+        let result = stop_step("out.stop_until", Some(id), deadline, || {
+            out.stop_until(deadline)
+        });
         self.last[id.index()] = Some(out.stats());
         result
     }
@@ -506,15 +533,16 @@ impl Broadcast {
             }
             return Ok(());
         }
-        if self
+        let Some(worker) = self
             .workers
             .get(id.index())
             .ok_or(MediaError::UnsupportedFormat)?
-            .is_none()
-        {
+            .as_ref()
+        else {
             return Ok(());
-        }
+        };
         let deadline = Instant::now() + STOP_BUDGET;
+        worker.begin_drain();
         self.encoders
             .detach(id)
             .and(self.finish_worker(id, deadline))
@@ -538,7 +566,11 @@ impl Broadcast {
                 let output = self.raw.ndi.take();
                 if let Some(mut out) = output {
                     joins.push(scope.spawn(move || {
-                        let stop = out.stop_until(deadline).inspect_err(|_| port.failure());
+                        let stop =
+                            stop_step("out.stop_until", Some(OutputId::Ndi), deadline, || {
+                                out.stop_until(deadline)
+                            })
+                            .inspect_err(|_| port.failure());
                         *last = out.stats();
                         stop
                     }));
@@ -549,27 +581,35 @@ impl Broadcast {
                 let last = &mut self.last_sdi;
                 let port = &self.raw.sdi;
                 joins.push(scope.spawn(move || {
-                    let result = out.stop().inspect_err(|_| port.failure());
+                    let result =
+                        stop_step("out.stop", Some(OutputId::Sdi), deadline, || out.stop())
+                            .inspect_err(|_| port.failure());
                     *last = out.stats();
                     result
                 }));
             }
-            let mut result = self.encoders.stop();
-            tracing::debug!(
-                remaining_ms = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis(),
-                "encoders drained"
-            );
-            for (slot, last) in self.workers.iter_mut().zip(&mut self.last) {
-                if let Some(mut out) = slot.take() {
-                    joins.push(scope.spawn(move || {
-                        let stop = out.stop_until(deadline);
-                        *last = Some(out.stats());
-                        stop
-                    }));
-                }
+            for worker in self.workers.iter().flatten() {
+                worker.begin_drain();
             }
+            let slots = self.workers.iter_mut().zip(&mut self.last);
+            let pending = &mut joins;
+            let close_sinks = move || {
+                for (index, (slot, last)) in slots.enumerate() {
+                    if let Some(mut out) = slot.take() {
+                        let id = OutputId::ALL[index];
+                        pending.push(scope.spawn(move || {
+                            let stop = stop_step("out.stop_until", Some(id), deadline, || {
+                                out.stop_until(deadline)
+                            });
+                            *last = Some(out.stats());
+                            stop
+                        }));
+                    }
+                }
+            };
+            let mut result = stop_step("encoders.stop", None, deadline, || {
+                self.encoders.stop_with_drain(deadline, close_sinks)
+            });
             for handle in joins {
                 result = result.and(handle.join().unwrap_or(Err(MediaError::Disconnected)));
             }

@@ -3,13 +3,13 @@
 use crate::{CodecConfig, PacketQueue, VideoEncoder};
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use parking_lot::{Mutex, RwLock};
-use skmix_config::{EncodeConfig, RecordingMode, VideoBackend, VideoEncodeProfile};
+use skmix_config::{EncodeConfig, RecordingMode, StreamFpsMode, VideoBackend, VideoEncodeProfile};
 use skmix_core::{
     AudioBusId, AudioFrame, EncodedPacket, FrameRate, MediaError, OutputId, StreamKind, VideoFrame,
 };
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -23,11 +23,14 @@ use meter::Meter;
 
 const MAX_PENDING: usize = 16;
 const DRAIN_LIMIT: Duration = Duration::from_millis(300);
+const STOP_LIMIT: Duration = Duration::from_millis(450);
 type Routes = [Option<Destination>; 4];
 
 struct Destination {
     token: u64,
     queue: PacketQueue,
+    submitted_before_attach: i64,
+    started: AtomicBool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -103,9 +106,65 @@ impl RecordBoundary {
     }
 }
 
+/// A lane's cadence and sender are published atomically. Staging the next
+/// session cannot change the timing of an already attached muxer.
+struct Ingress {
+    sender: Sender<Work>,
+    mode: StreamFpsMode,
+    fps: FrameRate,
+    seen: AtomicBool,
+    latest_pts: AtomicI64,
+}
+
+impl Ingress {
+    fn new(sender: Sender<Work>, mode: StreamFpsMode, fps: FrameRate) -> Self {
+        Self {
+            sender,
+            mode,
+            fps,
+            seen: AtomicBool::new(false),
+            latest_pts: AtomicI64::new(i64::MIN),
+        }
+    }
+
+    fn select<'a>(
+        &self,
+        native: &'a VideoFrame,
+        stream: Option<&'a VideoFrame>,
+    ) -> Result<Option<&'a VideoFrame>, MediaError> {
+        if self.mode.is_native() {
+            return Ok(Some(native));
+        }
+        // Use the common clock, not the number of frames in this queue.
+        // A late attach or lost tick must never invert the phase of a pair.
+        let period = self.fps.pts_increment_90khz();
+        let phase = native.pts.0.rem_euclid(period);
+        if phase != 0 && phase != period / 2 {
+            return Err(MediaError::InvalidConfig("unaligned Program PTS".into()));
+        }
+        let frame = if self.mode == StreamFpsMode::HalfRateDecimate {
+            if phase != 0 {
+                return Ok(None);
+            }
+            stream.unwrap_or(native)
+        } else {
+            let first = !self.seen.swap(true, Ordering::Relaxed);
+            // The first half of a pair may predate the first subscription.
+            if phase == 0 || (first && stream.is_none()) {
+                return Ok(None);
+            }
+            stream.ok_or(MediaError::UnsupportedFormat)?
+        };
+        if frame.pts.0.checked_add(phase) != Some(native.pts.0) {
+            return Err(MediaError::InvalidConfig("unaligned stream PTS".into()));
+        }
+        Ok(Some(frame))
+    }
+}
+
 #[derive(Default)]
 struct Lane {
-    tx: RwLock<Option<Sender<Work>>>,
+    tx: RwLock<Option<Ingress>>,
     outputs: RwLock<Routes>,
     boundary: Mutex<RecordBoundary>,
     meter: Mutex<EncoderStats>,
@@ -117,12 +176,26 @@ struct Lane {
     clips: AtomicU64,
 }
 impl Lane {
-    fn send(&self, build: impl FnOnce() -> Work, dropped: &AtomicU64) -> Result<(), MediaError> {
+    fn send(
+        &self,
+        build: impl FnOnce(&Ingress) -> Result<Option<Work>, MediaError>,
+        dropped: &AtomicU64,
+    ) -> Result<(), MediaError> {
         let guard = self.tx.read();
         let Some(tx) = guard.as_ref() else {
             return Ok(());
         };
-        tx.try_send(build()).map_err(|error| {
+        let Some(work) = build(tx).inspect_err(|_| {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        })?
+        else {
+            return Ok(());
+        };
+        let pts = match &work {
+            Work::Video(frame, _, _) => Some(frame.pts.0),
+            _ => None,
+        };
+        tx.sender.try_send(work).map_err(|error| {
             if matches!(error, TrySendError::Full(Work::Video(_, _, true))) {
                 self.key.store(true, Ordering::Release);
             }
@@ -131,7 +204,30 @@ impl Lane {
                 TrySendError::Full(_) => MediaError::QueueFull,
                 TrySendError::Disconnected(_) => MediaError::Disconnected,
             }
-        })
+        })?;
+        if let Some(pts) = pts {
+            tx.latest_pts.store(pts, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn subscribe(&self, id: OutputId, token: u64, queue: PacketQueue, tx: Option<Ingress>) {
+        // Taking the write guard pairs with send's read guard. No video
+        // submission can slip between this PTS cut and the IDR request.
+        let mut active = self.tx.write();
+        let submitted_before_attach = active.as_ref().map_or(i64::MIN, |ingress| {
+            ingress.latest_pts.load(Ordering::Relaxed)
+        });
+        self.outputs.write()[id.index()] = Some(Destination {
+            token,
+            queue,
+            submitted_before_attach,
+            started: AtomicBool::new(false),
+        });
+        self.key.store(true, Ordering::Release);
+        if tx.is_some() {
+            *active = tx;
+        }
     }
 
     fn emit(&self, packet: &Arc<EncodedPacket>, recipients: Option<[u64; 4]>) {
@@ -140,12 +236,25 @@ impl Lane {
             if recipients.is_some_and(|tokens| tokens[index] != dest.token) {
                 continue;
             }
+            // Lookahead and pending work can still produce pictures from
+            // the previous GOP, including an older IDR. Only a new route
+            // waits for a fresh IDR. Existing destinations stay continuous.
+            let started = dest.started.load(Ordering::Relaxed);
+            if !started
+                && (packet.kind != StreamKind::VideoH264
+                    || !packet.is_keyframe
+                    || packet.pts.0 <= dest.submitted_before_attach)
+            {
+                continue;
+            }
             if index == OutputId::Recorder.index() && !self.boundary.lock().accept(packet) {
                 continue;
             }
             // The individual queue records overflow. Never retry a failed
             // write here: a slow receiver must not inhibit another receiver.
-            let _ = dest.queue.try_push(packet.clone());
+            if dest.queue.try_push(packet.clone()).is_ok() && !started {
+                dest.started.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -190,16 +299,37 @@ impl EncodeHandle {
     /// # Errors
     /// A busy or failed encoder rejected the frame. Other lanes still receive it.
     pub fn try_video(&self, frame: &VideoFrame) -> Result<(), MediaError> {
+        self.try_video_pair(frame, None)
+    }
+
+    /// Submit every Program tick. GPU Blend supplies the result of a pair
+    /// alongside the second tick, timestamped at the first one. Decimation
+    /// reuses the native NV12 allocation unless a stream frame was supplied.
+    /// # Errors
+    /// Reports a missing blend, invalid PTS or lane pressure independently
+    /// of delivery to the native recording lane.
+    pub fn try_video_pair(
+        &self,
+        native: &VideoFrame,
+        stream: Option<&VideoFrame>,
+    ) -> Result<(), MediaError> {
         // Associate a request with the first submission *after* the command.
         // Already queued frames can then finish without moving the IDR back.
         self.submit(|l| {
             l.send(
-                || {
-                    Work::Video(
-                        frame.clone(),
+                |tx| {
+                    let Some(selected) = tx.select(native, stream)? else {
+                        return Ok(None);
+                    };
+                    let mut frame = selected.clone();
+                    if !tx.mode.is_native() {
+                        frame.format.source_fps = Some(f64::from(tx.fps.fps_num()));
+                    }
+                    Ok(Some(Work::Video(
+                        frame,
                         Instant::now(),
                         l.key.swap(false, Ordering::AcqRel),
-                    )
+                    )))
                 },
                 &l.lost_v,
             )
@@ -234,7 +364,8 @@ impl EncodeHandle {
 }
 
 struct Worker {
-    config: CodecConfig,
+    config: Arc<Mutex<CodecConfig>>,
+    packets_done: Receiver<bool>,
     join: JoinHandle<Result<(), MediaError>>,
     retiring: bool,
 }
@@ -261,15 +392,25 @@ pub struct EncodePipeline {
 }
 
 impl EncodePipeline {
-    /// No codecs or threads are started until a sink attaches.
-    /// # Errors
-    /// Rejects unsupported AAC rates.
-    pub fn new(cfg: &EncodeConfig, fps: FrameRate, audio_kbps: u32) -> Result<Self, MediaError> {
+    fn check_rates(cfg: &EncodeConfig, fps: FrameRate, audio_kbps: u32) -> Result<(), MediaError> {
+        if !cfg.stream_fps_mode.supports(fps) {
+            return Err(MediaError::InvalidConfig(
+                "half-rate streaming requires a 50p or 60p project".into(),
+            ));
+        }
         if !(128..=320).contains(&audio_kbps) {
             return Err(MediaError::InvalidConfig(
                 "AAC bitrate outside 128..320 kbps".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// No codecs or threads are started until a sink attaches.
+    /// # Errors
+    /// Rejects unsupported project/stream combinations or AAC rates.
+    pub fn new(cfg: &EncodeConfig, fps: FrameRate, audio_kbps: u32) -> Result<Self, MediaError> {
+        Self::check_rates(cfg, fps, audio_kbps)?;
         Ok(Self {
             cfg: cfg.clone(),
             fps,
@@ -310,6 +451,7 @@ impl EncodePipeline {
                     .read()
                     .as_ref()
                     .ok_or(MediaError::Disconnected)?
+                    .sender
                     .try_send(Work::Preroll(ack))
                     .map_err(|e| match e {
                         TrySendError::Full(_) => MediaError::QueueFull,
@@ -381,13 +523,9 @@ impl EncodePipeline {
     /// Stage new profiles for the next codec startup. Existing lanes and
     /// active recording subscriptions retain their original identities.
     /// # Errors
-    /// Rejects an invalid AAC bitrate.
+    /// Rejects unsupported project/stream combinations or AAC rates.
     pub fn configure(&mut self, cfg: &EncodeConfig, audio_kbps: u32) -> Result<(), MediaError> {
-        if !(128..=320).contains(&audio_kbps) {
-            return Err(MediaError::InvalidConfig(
-                "AAC bitrate outside 128..320 kbps".into(),
-            ));
-        }
+        Self::check_rates(cfg, self.fps, audio_kbps)?;
         self.cfg.clone_from(cfg);
         self.audio_kbps = audio_kbps;
         Ok(())
@@ -456,7 +594,10 @@ impl EncodePipeline {
                 return Err(MediaError::Timeout);
             }
             if let Err(error) = join(slot, lane, Instant::now()) {
-                tracing::warn!(%error, "retired encoder exited with an error");
+                tracing::warn!(
+                    timed_out = matches!(error, MediaError::Timeout),
+                    "retired encoder exited with an error"
+                );
             }
         }
         if slot.as_ref().is_some_and(|worker| worker.failed(lane)) {
@@ -479,29 +620,32 @@ impl EncodePipeline {
         )?;
         let slot = &mut ctrl.workers[index];
         let (config, tx) = if let Some(worker) = slot {
-            {
-                let mut config = worker.config.clone();
-                config.video_kbps = lane.meter.lock().target_kbps;
-                (config, None)
-            }
+            let mut config = worker.config.lock().clone();
+            config.audio_kbps = audio.bitrate;
+            config.audio_extradata = audio.data;
+            (config, None)
         } else {
-            let (worker, tx) =
-                spawn(lane, profile.clone(), self.fps, audio, index).inspect_err(|_| {
-                    let _ = self.handle.audio.remove(id);
-                })?;
-            let config = worker.config.clone();
+            let mode = if index == 0 {
+                self.cfg.stream_fps_mode
+            } else {
+                StreamFpsMode::ProjectNative
+            };
+            let fps = mode.output_fps(self.fps);
+            let mut profile = profile.clone();
+            if !mode.is_native() {
+                profile.keyint_sec = 2;
+            }
+            let (worker, tx) = spawn(lane, profile, fps, audio, index).inspect_err(|_| {
+                let _ = self.handle.audio.remove(id);
+            })?;
+            let config = worker.config.lock().clone();
             *slot = Some(worker);
-            (config, Some(tx))
+            (config, Some(Ingress::new(tx, mode, fps)))
         };
         if id == OutputId::Recorder {
             *lane.boundary.lock() = RecordBoundary::default();
         }
-        lane.outputs.write()[id.index()] = Some(Destination { token, queue });
-        lane.key.store(true, Ordering::Release);
-        // Publish the worker only after its first destination is installed.
-        if tx.is_some() {
-            *lane.tx.write() = tx;
-        }
+        lane.subscribe(id, token, queue, tx);
         Ok(config)
     }
 
@@ -570,6 +714,16 @@ impl EncodePipeline {
     pub fn try_video(&self, frame: &VideoFrame) -> Result<(), MediaError> {
         self.handle.try_video(frame)
     }
+    /// See [`EncodeHandle::try_video_pair`].
+    /// # Errors
+    /// Reports missing frames, timing errors or lane pressure.
+    pub fn try_video_pair(
+        &self,
+        native: &VideoFrame,
+        stream: Option<&VideoFrame>,
+    ) -> Result<(), MediaError> {
+        self.handle.try_video_pair(native, stream)
+    }
     /// # Errors
     /// Signals input backpressure or a disconnected worker.
     pub fn try_audio(&self, frame: &AudioFrame) -> Result<(), MediaError> {
@@ -606,21 +760,84 @@ impl EncodePipeline {
         Ok(())
     }
 
-    /// Close both producers before joining either worker, permitting parallel
-    /// drains of the lookahead buffers. Output consumers are still running.
+    /// Drain all packets within 300 ms. Once all packets are ready, native
+    /// teardown may continue up to 450 ms from the beginning of shutdown.
     /// # Errors
-    /// Reports codec or thread failure, or a timeout if the two workers
-    /// do not finish within their shared 300 ms budget.
+    /// Reports codec or thread failure, or a missed shared deadline.
     pub fn stop(&self) -> Result<(), MediaError> {
-        let deadline = Instant::now() + DRAIN_LIMIT;
+        self.stop_with_drain(Instant::now() + STOP_LIMIT, || {})
+    }
+
+    /// Launch sink shutdown once the last packets are queued. Native codec
+    /// destruction can then overlap the network drain and file trailer.
+    /// The callback must return promptly and must not re-enter this pipeline.
+    /// # Errors
+    /// Reports codec or thread failure, or a missed shared deadline. On
+    /// failure the callback runs after the affected routes are revoked.
+    pub fn stop_with_drain(
+        &self,
+        deadline: Instant,
+        start_outputs: impl FnOnce(),
+    ) -> Result<(), MediaError> {
+        let started = Instant::now();
+        let drain_by = deadline.min(started + DRAIN_LIMIT);
         let mut ctrl = self.control.lock();
+        let first = !ctrl.stopped;
         ctrl.stopped = true;
-        let mut result = ctrl.audio.stop(&self.handle.audio, deadline);
+        let audio_start = Instant::now();
+        let audio = ctrl.audio.stop(&self.handle.audio, drain_by);
+        if first || audio.is_err() {
+            tracing::info!(
+                elapsed_us = audio_start.elapsed().as_micros(),
+                lock_us = audio_start.duration_since(started).as_micros(),
+                limit_us = DRAIN_LIMIT.as_micros(),
+                ok = audio.is_ok(),
+                timed_out = matches!(&audio, Err(MediaError::Timeout)),
+                "AAC drain"
+            );
+        }
         for lane in &self.handle.lanes {
             lane.tx.write().take();
         }
-        for (worker, lane) in ctrl.workers.iter_mut().zip(&self.handle.lanes) {
-            result = result.and(join(worker, lane, deadline));
+        let flushed = audio.is_ok()
+            && ctrl.workers.iter().flatten().all(|worker| {
+                !worker.retiring && worker.packets_done.recv_deadline(drain_by) == Ok(true)
+            });
+        if flushed {
+            start_outputs();
+            self.join_workers(&mut ctrl, started, deadline.min(started + STOP_LIMIT))
+        } else {
+            // A failed or tardy producer must not write into a closing sink.
+            // Preserve the original deadline, quarantine and first error.
+            let result = audio.and(self.join_workers(&mut ctrl, started, drain_by));
+            start_outputs();
+            result
+        }
+    }
+
+    fn join_workers(
+        &self,
+        ctrl: &mut Controller,
+        started: Instant,
+        deadline: Instant,
+    ) -> Result<(), MediaError> {
+        let mut result = Ok(());
+        for (i, (worker, lane)) in ctrl.workers.iter_mut().zip(&self.handle.lanes).enumerate() {
+            let joining = Instant::now();
+            let active = worker.is_some();
+            let joined = join(worker, lane, deadline);
+            if active {
+                tracing::info!(
+                    lane = ["stream", "record"][i],
+                    budget_us = deadline.saturating_duration_since(joining).as_micros(),
+                    elapsed_us = joining.elapsed().as_micros(),
+                    total_us = started.elapsed().as_micros(),
+                    ok = joined.is_ok(),
+                    timed_out = matches!(&joined, Err(MediaError::Timeout)),
+                    "video encoder join"
+                );
+            }
+            result = result.and(joined);
         }
         result
     }
@@ -641,6 +858,17 @@ fn join(worker: &mut Option<Worker>, lane: &Lane, deadline: Instant) -> Result<(
         if w.retiring || remaining.is_zero() {
             // Never interrupt a native library in the middle of a call.
             // The thread retains its own Arc and releases all codecs on exit.
+            let pending = lane
+                .meter
+                .try_lock()
+                .map(|s| s.frames.saturating_sub(s.video_packets));
+            tracing::warn!(
+                worker = w.join.thread().name().unwrap_or("video"),
+                retiring = w.retiring,
+                deadline_expired = remaining.is_zero(),
+                pending_video = ?pending,
+                "encoder drain incomplete"
+            );
             w.retiring = true;
             *lane.outputs.write() = Routes::default();
             return Err(MediaError::Timeout);
@@ -667,27 +895,42 @@ fn spawn(
     };
     let (tx, rx) = bounded(depth * 4);
     let (startup, ready) = bounded(1);
+    let (drained, packets_done) = bounded(1);
     let shared = lane.clone();
     let join = thread::Builder::new()
         .name(["stream-encoder", "record-encoder"][index].into())
         .spawn(move || {
-            let video = VideoEncoder::new(&profile, fps)?;
+            let mut video = VideoEncoder::new(&profile, fps)?;
             let mut meter = Meter::new(video.backend(), &video, &audio, fps);
             *shared.meter.lock() = meter.stats.clone();
+            let config = Arc::new(Mutex::new(CodecConfig {
+                fps,
+                video_extradata: video.extradata().to_vec(),
+                audio_extradata: audio.data,
+                video_kbps: profile.bitrate_kbps,
+                audio_kbps: audio.bitrate,
+            }));
             startup
-                .send(CodecConfig {
-                    fps,
-                    video_extradata: video.extradata().to_vec(),
-                    audio_extradata: audio.data,
-                    video_kbps: profile.bitrate_kbps,
-                    audio_kbps: audio.bitrate,
-                })
+                .send(config.clone())
                 .map_err(|_| MediaError::Disconnected)?;
-            let result = run(&shared, &rx, video, &mut meter);
+            let result = run(&shared, &rx, &mut video, &mut meter, &config);
             meter.stats.active = false;
             *shared.meter.lock() = meter.stats.clone();
+            // run has emitted all delayed video and the remaining AAC tail.
+            // Release native objects only on this thread, after notification.
+            let _ = drained.send(result.is_ok());
+            let teardown = Instant::now();
+            drop(video);
+            tracing::info!(
+                worker = ["stream", "record"][index],
+                elapsed_us = teardown.elapsed().as_micros(),
+                "video codec released"
+            );
             if let Err(ref error) = result {
-                tracing::error!(%error,"encoder worker stopped");
+                tracing::error!(
+                    timed_out = matches!(error, MediaError::Timeout),
+                    "encoder worker stopped"
+                );
             }
             result
         })?;
@@ -699,6 +942,7 @@ fn spawn(
         Ok((
             Worker {
                 config,
+                packets_done,
                 join,
                 retiring: false,
             },
@@ -714,8 +958,9 @@ fn spawn(
 fn run(
     lane: &Lane,
     rx: &Receiver<Work>,
-    mut video: VideoEncoder,
+    video: &mut VideoEncoder,
     meter: &mut Meter,
+    config: &Mutex<CodecConfig>,
 ) -> Result<(), MediaError> {
     for event in rx {
         match event {
@@ -735,8 +980,16 @@ fn run(
                 }
                 meter.begin(frame.pts, at);
                 let start = Instant::now();
+                let changing = video.reconfig_pending();
                 video.encode(&frame, key, |pkt| meter.video(lane, pkt))?;
-                meter.sync_rate(&video);
+                if changing && !video.reconfig_pending() {
+                    // A CBR change can replace the HRD in SPS. Late
+                    // subscribers need that header along with the new rate.
+                    let mut cfg = config.lock();
+                    cfg.video_kbps = video.bitrate_kbps();
+                    cfg.video_extradata = video.extradata().to_vec();
+                }
+                meter.sync_rate(video);
                 meter.frame_done(start.elapsed());
             }
             Work::Audio(unit) => meter.audio(lane, unit),
@@ -746,7 +999,24 @@ fn run(
         }
         *lane.meter.lock() = meter.stats.clone();
     }
-    video.flush(|pkt| meter.video(lane, pkt))?;
+    let flush = Instant::now();
+    let thread = thread::current();
+    let worker = thread.name().unwrap_or("video");
+    tracing::info!(
+        worker,
+        pending_video = meter.stats.frames.saturating_sub(meter.stats.video_packets),
+        "video flush started"
+    );
+    let flushed = video.flush(|pkt| meter.video(lane, pkt));
+    tracing::info!(
+        worker,
+        elapsed_us = flush.elapsed().as_micros(),
+        pending_video = meter.stats.frames.saturating_sub(meter.stats.video_packets),
+        ok = flushed.is_ok(),
+        timed_out = matches!(&flushed, Err(MediaError::Timeout)),
+        "video flush finished"
+    );
+    flushed?;
     meter.finish(lane);
     Ok(())
 }

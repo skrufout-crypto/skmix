@@ -3,7 +3,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -18,7 +18,7 @@ use skmix_core::{
     EncodedOutput, EncodedPacket, MediaError, OutputId, OutputStatus, ReconnectBackoff, StreamKind,
 };
 
-use crate::{ffi::ffmpeg::Muxer, recorder::RecorderOutput};
+use crate::{ffi::ffmpeg::Muxer, recorder::RecorderOutput, rtmp_trace::Trace};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SrtSample {
@@ -137,7 +137,14 @@ impl Destination {
         let cancel = Arc::clone(&link.cancel);
         let mut file = None;
         let mux = match self {
-            Self::Rtmp(config) => Muxer::rtmp(config, codec, cancel)?,
+            Self::Rtmp(config) => Muxer::rtmp(
+                config,
+                codec,
+                cancel,
+                &link.trace,
+                link.rtmp_rate.clone(),
+                link.drain.clone(),
+            )?,
             Self::Recording(config) => {
                 let (record, handle) = RecorderOutput::create(config)?;
                 let mux = Muxer::file(handle, config.container, codec, cancel)?;
@@ -162,32 +169,45 @@ impl Destination {
     }
 }
 
+pub(crate) fn has_idr(packet: &EncodedPacket) -> bool {
+    packet.kind == StreamKind::VideoH264
+        && packet.is_keyframe
+        && packet
+            .data
+            .windows(4)
+            .any(|p| p[..3] == [0, 0, 1] && p[3] & 31 == 5)
+}
+
 /// Both timestamps are taken from the same access unit. The presentation
 /// boundary excludes older AAC, including negative codec priming. The decode
 /// boundary preserves the original composition offset when B-frames are in use.
 #[derive(Default)]
 struct IdGate {
     start: Option<(i64, i64)>,
+    boundary: Option<(i64, i64)>,
+    recovering: bool,
 }
 
 impl IdGate {
+    fn resync(&mut self) {
+        self.boundary = None;
+        self.recovering = true;
+    }
+
     fn accept(&mut self, packet: &EncodedPacket) -> Option<i64> {
         let video = packet.kind == StreamKind::VideoH264;
-        if self.start.is_none()
-            && video
-            && packet.is_keyframe
-            && packet
-                .data
-                .windows(4)
-                .any(|p| p[..3] == [0, 0, 1] && p[3] & 31 == 5)
-        {
-            self.start = Some((packet.pts.0, packet.dts.0));
+        if self.boundary.is_none() && has_idr(packet) {
+            let boundary = (packet.pts.0, packet.dts.0);
+            self.boundary = Some(boundary);
+            self.start.get_or_insert(boundary);
+            self.recovering = false;
         }
-        let (first, origin) = self.start?;
+        let (_, origin) = self.start?;
+        let (first, earliest) = self.boundary?;
         // Pick the nearest AAC boundary after the IDR in decode order.
         // Never introduce a negative DTS when there is no B-frame offset.
         (video
-            || (packet.dts.0 >= origin
+            || (packet.dts.0 >= earliest
                 && packet.pts.0.saturating_add(packet.duration_90k / 2) >= first))
             .then_some(origin)
     }
@@ -209,10 +229,20 @@ impl Connection {
         backoff: &mut ReconnectBackoff,
     ) -> Result<(), MediaError> {
         let Some(origin) = self.gate.accept(packet) else {
-            shared.stats.lock().skipped += 1;
+            if self.gate.recovering {
+                shared.stats.lock().dropped += 1;
+                shared.trace.dropped("awaiting_recovery_idr", 1);
+            } else {
+                shared.stats.lock().skipped += 1;
+                shared.trace.skip(packet);
+            }
             return Ok(());
         };
-        self.mux.write(packet, origin)?;
+        let result = self.mux.write(packet, origin);
+        shared
+            .trace
+            .write(packet, self.mux.write_us, result.as_ref().err());
+        result?;
         backoff.reset();
         let bytes = packet.data.len() as u64;
         self.payload += bytes;
@@ -277,12 +307,15 @@ impl Connection {
         &mut self,
         link: &Shared,
         backoff: &mut ReconnectBackoff,
-        initial: u64,
+        mut initial: u64,
     ) -> Result<(), MediaError> {
         loop {
             self.sample(link)?;
-            if link.queue.dropped_count() != initial {
-                return Err(MediaError::QueueFull);
+            let dropped = link.queue.dropped_count();
+            if dropped != initial {
+                initial = dropped;
+                link.recover_overflow(&mut self.gate)?;
+                continue;
             }
             if let Some(packet) = link.queue.try_pop() {
                 if let Err(e) = self.write(&packet, link, backoff) {
@@ -308,6 +341,9 @@ impl Connection {
 }
 
 struct Shared {
+    rtmp_rate: Arc<AtomicU32>,
+    drain: Arc<AtomicBool>,
+    trace: Trace,
     id: OutputId,
     stats: Mutex<OutputStats>,
     queue: PacketQueue,
@@ -321,7 +357,20 @@ impl Shared {
         self.stop.load(Ordering::Acquire)
     }
 
-    fn discard(&self) {
+    fn recover_overflow(&self, gate: &mut IdGate) -> Result<(), MediaError> {
+        if !matches!(self.id, OutputId::Rtmp1 | OutputId::Rtmp2) {
+            return Err(MediaError::QueueFull);
+        }
+        // Failed pushes leave a hole after the old FIFO contents.
+        // Keep this TCP session and its original timestamp origin.
+        self.discard("stale_gop");
+        gate.resync();
+        self.force_idr.store(true, Ordering::Release);
+        self.stats.lock().first_idr = false;
+        Ok(())
+    }
+
+    fn discard(&self, reason: &'static str) {
         let mut dropped = 0;
         // Bound each pass even if the encoder remains active.
         for _ in 0..self.queue.capacity() {
@@ -331,6 +380,9 @@ impl Shared {
             dropped += 1;
         }
         self.stats.lock().dropped += dropped;
+        if dropped != 0 {
+            self.trace.dropped(reason, dropped);
+        }
     }
 
     fn serve(
@@ -349,8 +401,10 @@ impl Shared {
             if self.closing() && !file {
                 return Ok(());
             }
+            let mut established_rtmp = false;
             let fault = match target.open(codec, self) {
                 Ok(mut conn) => {
+                    established_rtmp = matches!(target, Destination::Rtmp(_));
                     // A long handshake may leave an older IDR in front of a
                     // gap. Keep this snapshot through the first read so that a
                     // concurrent overflow during discard is detected as well.
@@ -364,7 +418,7 @@ impl Shared {
                         let _ = ready.send(Ok(()));
                     }
                     if after_open != before_open || self.stats.lock().reconnects > 0 {
-                        self.discard();
+                        self.discard("post_handshake");
                     }
                     if self.id == OutputId::Srt {
                         self.stats.lock().apply_srt(SrtSample::default());
@@ -372,13 +426,11 @@ impl Shared {
                     self.force_idr.store(true, Ordering::Release);
                     let writing = conn.run(self, &mut backoff, after_open);
                     let finalized = conn.finish(self);
+                    let outcome = writing.and(finalized);
                     if file {
-                        return writing.and(finalized);
+                        return outcome;
                     }
-                    if self.closing() {
-                        return Ok(());
-                    }
-                    writing.and(finalized)
+                    outcome
                 }
                 Err(e) if file => {
                     let _ = ready.send(Err(e));
@@ -387,12 +439,21 @@ impl Shared {
                 Err(e) => Err(e),
             };
             if self.closing() {
+                // A cancelled handshake has no accepted media. Once connected,
+                // errors in write, trailer, native close or relay drain matter.
+                if established_rtmp {
+                    if let Err(error) = &fault {
+                        self.trace.finalize_error(error);
+                    }
+                    return fault;
+                }
                 return Ok(());
             }
             if let Err(MediaError::InvalidConfig(message)) = fault {
                 return Err(MediaError::InvalidConfig(message));
             }
             let delay = backoff.next_delay();
+            self.trace.retry(fault.as_ref().err());
             let attempt = backoff.attempt();
             {
                 let mut stats = self.stats.lock();
@@ -402,7 +463,7 @@ impl Shared {
                 stats.bitrate_kbps = 0;
             }
             tracing::warn!(id=?self.id, attempt, "output disconnected, reconnecting");
-            self.discard();
+            self.discard("retry_backlog");
             let until = Instant::now() + delay;
             while !self.closing() && Instant::now() < until {
                 thread::park_timeout(until.saturating_duration_since(Instant::now()));
@@ -424,6 +485,12 @@ pub struct OutputWorker {
 impl OutputWorker {
     /// Start an independent packet consumer. Recorder creation is acknowledged
     /// after opening the container. Network connection attempts run in the background.
+    ///
+    /// For an RTMP diagnostic session set `SKMIX_RTMP_TRACE_DIR` to a new
+    /// directory. Each output creates its own `rtmp1.csv` or `rtmp2.csv`.
+    /// The summary count is the number of lost trace events. Packet peaks
+    /// measure encoded payload. Wire peaks measure TCP writes before the
+    /// final drain, with a separate column covering the complete session.
     /// # Errors
     /// Invalid setup, missing transport or recording creation failure.
     pub fn start(
@@ -440,6 +507,9 @@ impl OutputWorker {
             None
         };
         let shared = Arc::new(Shared {
+            rtmp_rate: Arc::new(AtomicU32::new(codec.video_kbps)),
+            drain: Arc::new(AtomicBool::new(false)),
+            trace: Trace::start(id, &queue),
             id,
             queue,
             stats: Mutex::new(OutputStats {
@@ -457,7 +527,8 @@ impl OutputWorker {
             .name(format!("output-{id:?}"))
             .spawn(move || {
                 let result = state.serve(&target, &codec, &ready);
-                state.discard();
+                state.discard("shutdown");
+                state.trace.finish();
                 state.stats.lock().set_status(if result.is_err() {
                     OutputStatus::Error("output stopped after failure".into())
                 } else {
@@ -477,6 +548,20 @@ impl OutputWorker {
             return Err(e);
         }
         Ok(this)
+    }
+
+    pub(crate) fn set_rtmp_bitrate_kbps(&self, kbps: u32) {
+        if matches!(self.shared.id, OutputId::Rtmp1 | OutputId::Rtmp2) && kbps > 0 {
+            self.shared.rtmp_rate.store(kbps, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn begin_drain(&self) {
+        if matches!(self.shared.id, OutputId::Rtmp1 | OutputId::Rtmp2)
+            && !self.shared.drain.swap(true, Ordering::AcqRel)
+        {
+            self.shared.trace.drain();
+        }
     }
 
     #[must_use]
@@ -510,11 +595,15 @@ impl OutputWorker {
         if self.worker.is_none() {
             return Ok(());
         }
+        self.begin_drain();
         self.shared.stop.store(true, Ordering::Release);
         if let Some(worker) = &self.worker {
             worker.thread().unpark();
         }
-        let grace = if self.shared.id == OutputId::Srt {
+        let grace = if matches!(
+            self.shared.id,
+            OutputId::Rtmp1 | OutputId::Rtmp2 | OutputId::Srt
+        ) {
             200
         } else {
             70
@@ -653,6 +742,59 @@ mod tests {
         assert_eq!(gate.accept(&packet), Some(87_000));
         packet.pts = Pts90k(90_000);
         assert_eq!(gate.accept(&packet), Some(87_000));
+    }
+
+    #[test]
+    fn rtmp_queue_absorbs_four_seconds_then_resyncs_without_reconnecting() {
+        let queue = PacketQueue::new(512);
+        let mut link = Shared {
+            id: OutputId::Rtmp1,
+            queue: queue.clone(),
+            rtmp_rate: Arc::new(AtomicU32::new(4000)),
+            drain: Arc::default(),
+            trace: Trace::default(),
+            stats: Mutex::new(OutputStats {
+                first_idr: true,
+                ..OutputStats::default()
+            }),
+            stop: AtomicBool::default(),
+            cancel: Arc::default(),
+            force_idr: AtomicBool::default(),
+        };
+        let packet = Arc::new(EncodedPacket {
+            audio_bus: skmix_core::AudioBusId::Master,
+            kind: StreamKind::VideoH264,
+            data: Arc::new(vec![0, 0, 1, 0x65]),
+            dts: Pts90k(99_000),
+            pts: Pts90k(102_000),
+            duration_90k: 1500,
+            is_keyframe: true,
+            sequence: 0,
+        });
+        let mut gate = IdGate::default();
+        assert_eq!(gate.accept(&packet), Some(99_000));
+        // Reserve capacity for 60 H.264 and ceil(48000/1024) AAC packets/s.
+        for _ in 0..4 * (60 + 47) {
+            queue.try_push(packet.clone()).unwrap();
+        }
+        assert_eq!(queue.dropped_count(), 0);
+        while queue.try_push(packet.clone()).is_ok() {}
+        assert_eq!(queue.dropped_count(), 1);
+        link.recover_overflow(&mut gate).unwrap();
+        assert!(queue.is_empty());
+        assert!(gate.recovering);
+        assert!(link.force_idr.load(Ordering::Acquire));
+        assert_eq!(link.stats.lock().dropped, 512);
+        assert_eq!(link.stats.lock().reconnects, 0);
+        assert!(!link.stats.lock().first_idr);
+        assert!(!link.cancel.load(Ordering::Acquire));
+        for id in [OutputId::Recorder, OutputId::Srt] {
+            link.id = id;
+            assert!(matches!(
+                link.recover_overflow(&mut gate),
+                Err(MediaError::QueueFull)
+            ));
+        }
     }
 
     #[test]
