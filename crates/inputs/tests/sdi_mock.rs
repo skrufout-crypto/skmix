@@ -155,6 +155,19 @@ impl Observation {
             }
             self.transitions.push((mode, now));
         }
+        // The SDI mock submits one audio block after each video publication.
+        // Wait for that signal before taking the slot. Polling an empty slot
+        // every millisecond can itself cause a nonblocking callback to fail.
+        // Status polling above must continue during both signal losses.
+        let previous_blocks = self.audio_blocks;
+        for audio in rx.audio.try_iter() {
+            assert_eq!(audio.sequence, self.audio_blocks);
+            check_audio(&audio, pair);
+            self.audio_blocks += 1;
+        }
+        if self.audio_blocks == previous_blocks {
+            return;
+        }
         if let Some(video) = rx.video.take() {
             check_video(&video, pixel);
             if let Some((previous, _)) = self.last_video {
@@ -162,11 +175,6 @@ impl Observation {
             }
             self.epochs[usize::try_from((video.sequence / 5).min(3)).unwrap()] = true;
             self.last_video = Some((video.sequence, video.capture_instant));
-        }
-        for audio in rx.audio.try_iter() {
-            assert_eq!(audio.sequence, self.audio_blocks);
-            check_audio(&audio, pair);
-            self.audio_blocks += 1;
         }
     }
 }
