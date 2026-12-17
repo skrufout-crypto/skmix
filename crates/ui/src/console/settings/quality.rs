@@ -1,8 +1,8 @@
 use egui::{ComboBox, DragValue, Ui};
 use skmix_config::{
-    AppConfig, LatencyPreset as Delay, RateControl as Rate, RecordingContainer as Container,
-    RecordingMode, StreamFpsMode as Fps, VideoBackend as Backend, VideoEncodeProfile as Profile,
-    VIDEO_KBPS,
+    AppConfig, FrameRate, LatencyPreset as Delay, RateControl as Rate,
+    RecordingContainer as Container, RecordingMode, StreamFpsMode as Fps, VideoBackend as Backend,
+    VideoEncodeProfile as Profile, VIDEO_KBPS,
 };
 
 use super::{field, group, select, text_input, AMBER, DIM};
@@ -169,35 +169,45 @@ fn profile(ui: &mut Ui, p: &mut Profile, devices: &Devices, delay: Delay, stream
     });
 }
 
-pub(super) fn editor(ui: &mut Ui, cfg: &mut AppConfig, devices: &Devices) {
-    let enc = &mut cfg.encode;
-    let fps = cfg.project.fps;
-    let native = format!("{}p · Program", fps.fps_num());
-    let half = fps.fps_num() / 2;
-    if !enc.stream_fps_mode.supports(fps) {
-        enc.stream_fps_mode = Fps::ProjectNative;
-    }
+fn stream_rate(ui: &mut Ui, mode: &mut Fps, fps: FrameRate) {
+    // A legacy Blend session keeps its value until an operator deliberately
+    // selects a standard mode. Opening the form must never rewrite the draft.
     field(ui, "Частота эфира", |ui| {
-        let decimate = format!("{half}p · Decimate");
-        let blend = format!("{half}p · GPU Blend");
-        let options = [
-            (Fps::ProjectNative, native.as_str()),
-            (Fps::HalfRateDecimate, decimate.as_str()),
-            (Fps::HalfRateBlend, blend.as_str()),
-        ];
-        let count = if Fps::HalfRateBlend.supports(fps) {
-            3
-        } else {
-            1
-        };
-        select(
-            ui,
-            "stream-fps",
-            &mut enc.stream_fps_mode,
-            &options[..count],
-        );
+        ui.selectable_value(
+            mode,
+            Fps::ProjectNative,
+            format!("{}p · Native", fps.fps_num()),
+        )
+        .on_hover_text("Все кадры Program");
+        if Fps::HalfRateDecimate.supports(fps) {
+            ui.selectable_value(
+                mode,
+                Fps::HalfRateDecimate,
+                format!("{}p · Decimate", fps.fps_num() / 2),
+            )
+            .on_hover_text("Первый кадр каждой пары, без смешивания");
+        }
         ui.colored_label(DIM, "После перезапуска");
     });
+    if *mode == Fps::HalfRateBlend {
+        ui.colored_label(
+            AMBER,
+            "В сессии сохранён экспериментальный GPU Blend. Возможны двойные контуры на движении.",
+        );
+    }
+    if !mode.supports(fps) {
+        ui.colored_label(AMBER, "Для этой частоты проекта выберите Native.");
+    } else if *mode == Fps::HalfRateBlend {
+        ui.colored_label(
+            AMBER,
+            "Для эфира выберите Native или Decimate, сохраните настройки и перезапустите SKMIX.",
+        );
+    }
+}
+
+pub(super) fn editor(ui: &mut Ui, cfg: &mut AppConfig, devices: &Devices) {
+    let enc = &mut cfg.encode;
+    stream_rate(ui, &mut enc.stream_fps_mode, cfg.project.fps);
     let prior = enc.latency_preset;
     field(ui, "Профиль задержки", |ui| {
         select(
@@ -269,4 +279,83 @@ pub(super) fn editor(ui: &mut Ui, cfg: &mut AppConfig, devices: &Devices) {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{CentralPanel, Context, Event, Modifiers, PointerButton, Pos2, RawInput, Shape};
+
+    use super::*;
+
+    fn draw(
+        ctx: &Context,
+        mode: &mut Fps,
+        fps: FrameRate,
+        click: Option<(Pos2, bool)>,
+    ) -> Vec<(String, Pos2)> {
+        let mut input = RawInput::default();
+        if let Some((pos, pressed)) = click {
+            input.events.push(Event::PointerMoved(pos));
+            input.events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let output = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| stream_rate(ui, mode, fps));
+        });
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.visual_bounding_rect().center(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn normal_controls_only_offer_native_and_supported_decimation() {
+        for fps in FrameRate::ALL {
+            let mut mode = Fps::ProjectNative;
+            let labels = draw(&Context::default(), &mut mode, fps, None);
+            assert!(labels.iter().any(|(s, _)| s.ends_with("· Native")));
+            assert_eq!(
+                labels.iter().any(|(s, _)| s.ends_with("· Decimate")),
+                fps.fps_num() >= 50
+            );
+            assert!(!labels.iter().any(|(s, _)| s.contains("Blend")));
+            assert_eq!(mode, Fps::ProjectNative);
+        }
+    }
+
+    #[test]
+    fn legacy_blend_is_retained_until_a_standard_mode_is_clicked() {
+        for (fps, target, label) in [
+            (FrameRate::Fps50, Fps::HalfRateDecimate, "25p · Decimate"),
+            (FrameRate::Fps60, Fps::ProjectNative, "60p · Native"),
+            // A project-rate edit must also require an explicit choice.
+            (FrameRate::Fps25, Fps::ProjectNative, "25p · Native"),
+        ] {
+            let ctx = Context::default();
+            let mut mode = Fps::HalfRateBlend;
+            let labels = draw(&ctx, &mut mode, fps, None);
+            assert_eq!(mode, Fps::HalfRateBlend);
+            assert!(labels
+                .iter()
+                .any(|(s, _)| s.contains("экспериментальный GPU Blend")));
+            let (_, pos) = labels.iter().find(|(s, _)| s == label).unwrap();
+            for pressed in [true, false] {
+                draw(&ctx, &mut mode, fps, Some((*pos, pressed)));
+            }
+            assert_eq!(mode, target);
+            let updated = draw(&ctx, &mut mode, fps, None);
+            assert!(!updated.iter().any(|(s, _)| s.contains("Blend")));
+        }
+    }
 }

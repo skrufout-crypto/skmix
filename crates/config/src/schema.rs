@@ -182,6 +182,8 @@ pub enum StreamFpsMode {
     #[default]
     ProjectNative,
     HalfRateDecimate,
+    /// Experimental GPU path retained for sessions saved by earlier versions.
+    /// The standard operator controls do not offer it for new selections.
     HalfRateBlend,
 }
 
@@ -191,6 +193,7 @@ impl StreamFpsMode {
         matches!(self, Self::ProjectNative)
     }
 
+    /// Runtime compatibility includes experimental modes from saved sessions.
     #[must_use]
     pub const fn supports(self, project: FrameRate) -> bool {
         self.is_native() || matches!(project, FrameRate::Fps50 | FrameRate::Fps60)

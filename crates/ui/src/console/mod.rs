@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use egui::{vec2, CentralPanel, Context, Event, Key, Rect, Ui};
 use outputs::hdmi_out::HdmiMonitor;
-use skmix_config::{AppConfig, InputChannelConfig, OutputsConfig};
+use skmix_config::{AppConfig, InputChannelConfig, OutputsConfig, StreamFpsMode};
 use skmix_core::{ChannelId, ControlCommand, OutputId, OutputStatus};
 use widgets::{
     cell, clock, edge, key, left, number, BACK, BLUE, BORDER, DIM, FACE, HEAD, INK, PANEL,
@@ -25,7 +25,7 @@ pub(crate) struct Console {
     /// Connection parameters pinned at Start. The session can already
     /// describe the next connection while the previous one is on air.
     started: OutputsConfig,
-    stream_mode: skmix_config::StreamFpsMode,
+    stream_mode: StreamFpsMode,
     pub monitors: Vec<HdmiMonitor>,
     pub adapter_name: String,
     pub actions: Vec<Action>,
@@ -254,16 +254,21 @@ impl Console {
         ui.painter().rect_filled(bar, 0, BORDER);
         let snap = &frame.snapshot;
         let stream = self.stream_mode.output_fps(snap.clock.fps).fps_num();
-        let label = match self.stream_mode {
-            skmix_config::StreamFpsMode::ProjectNative => "Эфир",
-            skmix_config::StreamFpsMode::HalfRateDecimate => "Decimate",
-            skmix_config::StreamFpsMode::HalfRateBlend => "GPU Blend",
+        let project = snap.clock.fps.fps_num();
+        let details = "Program и поток H.264 · BT.709 · 48 кГц";
+        let (mode, color, tooltip) = match self.stream_mode {
+            StreamFpsMode::ProjectNative => (format!("1080p{project} / Native {stream}p"), DIM, details),
+            StreamFpsMode::HalfRateDecimate => (format!("1080p{project} / Decimate {stream}p"), DIM, details),
+            StreamFpsMode::HalfRateBlend => (
+                format!("1080p{project} / Blend {stream}p · эксперимент"),
+                widgets::AMBER,
+                "Активен экспериментальный GPU Blend из старой сессии. В разделе «Кодирование и качество» выберите Native или Decimate, сохраните настройки и перезапустите SKMIX.",
+            ),
         };
-        let mode = format!("1080p{}   /   {label} {stream}p", snap.clock.fps.fps_num());
         let area = cell(x + 110., y, 264., 48.);
-        left(ui, area, mode, 15., DIM);
+        left(ui, area, mode, 15., color);
         ui.interact(area, ui.id().with("stream-mode"), egui::Sense::hover())
-            .on_hover_text("Program и поток H.264 · BT.709 · 48 кГц");
+            .on_hover_text(tooltip);
         if let Some((message, _)) = self
             .notice
             .as_ref()

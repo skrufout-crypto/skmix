@@ -90,6 +90,33 @@ fn v1_sessions_default_to_native_and_only_fast_projects_allow_division() {
 }
 
 #[test]
+fn legacy_blend_survives_load_edit_save_and_backup_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.toml");
+    let mut cfg = AppConfig::sports(FrameRate::Fps50);
+    cfg.encode.stream_fps_mode = StreamFpsMode::HalfRateBlend;
+    skmix_config::save_atomic(&path, &cfg).unwrap();
+    let mut saved = skmix_config::load(&path).unwrap();
+    assert_eq!(saved, cfg);
+    saved.audio.aac_bitrate_kbps = 256;
+    skmix_config::save_atomic(&path, &saved).unwrap();
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains(r#"stream_fps_mode = "HalfRateBlend""#));
+    let loaded = skmix_config::load_with_fallback(&path).unwrap();
+    assert!(!loaded.used_backup);
+    assert_eq!(loaded.config, saved);
+
+    saved.encode.stream_fps_mode = StreamFpsMode::HalfRateDecimate;
+    skmix_config::save_atomic(&path, &saved).unwrap();
+    assert_eq!(skmix_config::load(&path).unwrap(), saved);
+    std::fs::write(&path, "invalid = [").unwrap();
+    let recovered = skmix_config::load_with_fallback(&path).unwrap();
+    assert!(recovered.used_backup);
+    assert_eq!(recovered.config, loaded.config);
+}
+
+#[test]
 fn sports_detail_keeps_independent_settings_and_explicit_edits() {
     for (backend, preset, multipass) in [
         (VideoBackend::Auto, "p7", true),
