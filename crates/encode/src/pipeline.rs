@@ -22,7 +22,9 @@ mod tests;
 use meter::Meter;
 
 const MAX_PENDING: usize = 16;
-const DRAIN_LIMIT: Duration = Duration::from_millis(300);
+// P7 with lookahead can still own 39 frames at EOS. Allow a replacement
+// encoder the same flush budget as a local one, leaving time for teardown.
+pub(crate) const DRAIN_LIMIT: Duration = Duration::from_millis(350);
 const STOP_LIMIT: Duration = Duration::from_millis(450);
 type Routes = [Option<Destination>; 4];
 
@@ -676,7 +678,7 @@ impl EncodePipeline {
     }
 
     /// # Errors
-    /// Last detachment drains delayed packets for at most 300 ms. A timeout
+    /// Last detachment drains delayed packets for at most 350 ms. A timeout
     /// revokes the routes and prevents reuse until the worker has exited.
     pub fn detach(&self, id: OutputId) -> Result<(), MediaError> {
         let deadline = Instant::now() + DRAIN_LIMIT;
@@ -760,7 +762,7 @@ impl EncodePipeline {
         Ok(())
     }
 
-    /// Drain all packets within 300 ms. Once all packets are ready, native
+    /// Drain all packets within 350 ms. Once all packets are ready, native
     /// teardown may continue up to 450 ms from the beginning of shutdown.
     /// # Errors
     /// Reports codec or thread failure, or a missed shared deadline.

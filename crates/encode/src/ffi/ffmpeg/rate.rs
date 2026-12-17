@@ -183,6 +183,46 @@ mod tests {
         clock.splice(46_500);
         assert!(clock.emit(&mut bad, &header).is_err());
     }
+
+    #[test]
+    fn half_rate_splice_preserves_reordered_pts_through_the_last_delayed_b_pictures() {
+        // The 25p handover at PTS 5_752_800 has three frames of decode
+        // delay. A reference picture may precede the last two B pictures.
+        // Only a fully drained GOP must be contiguous in presentation order.
+        let header = [0, 0, 0, 1, 0x67, 100, 0, 42, 0, 0, 1, 0x68, 1];
+        let presentation = [1, 0, 3, 2, 5, 4, 6, 8, 7, 10, 9, 12, 11, 15, 13, 14];
+        for duration in [3600, 3000] {
+            for new_delay in [3, 2] {
+                let mut timeline = Timeline::default();
+                let mut pts = Vec::new();
+                let base = 1592 * duration;
+                for (i, index) in presentation.into_iter().enumerate() {
+                    if i == 6 {
+                        timeline.splice(base + 6 * duration);
+                    }
+                    let mut p = packet(0);
+                    let n = i64::try_from(i).unwrap();
+                    let delay = if i < 6 { 3 } else { new_delay };
+                    p.duration_90k = duration;
+                    p.pts = Pts90k(base + index * duration);
+                    p.dts = Pts90k(base + (n - delay) * duration);
+                    p.is_keyframe = i == 6;
+                    if !p.is_keyframe {
+                        p.data = std::sync::Arc::new(vec![0, 0, 1, 0x41, 0xaa]);
+                    }
+                    timeline.emit(&mut p, &header).unwrap();
+                    assert_eq!(p.sequence, i as u64);
+                    assert_eq!(p.dts.0, base + (n - 3) * duration);
+                    assert_eq!(p.pts.0, base + index * duration);
+                    assert_eq!(p.data.starts_with(&header), i == 6);
+                    pts.push(p.pts.0);
+                }
+                pts.sort_unstable();
+                assert!(pts.windows(2).all(|pair| pair[1] - pair[0] == duration));
+            }
+        }
+    }
+
     #[test]
     fn strict_budget_does_not_hide_an_ignored_native_update() {
         let mut profile = AppConfig::default().encode.stream;

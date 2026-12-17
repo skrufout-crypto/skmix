@@ -33,17 +33,20 @@ impl Remote {
             packets: std::mem::take(packets),
         };
         self.send.send(job).map_err(|_| MediaError::Disconnected)?;
-        // A failed driver must not keep this worker blocked indefinitely.
-        *packets = self
-            .out
-            .recv_timeout(Duration::from_millis(250))
-            .map_err(|e| {
-                if e.is_timeout() {
-                    MediaError::Timeout
-                } else {
-                    MediaError::Disconnected
-                }
-            })??;
+        // A final flush can take longer than a single submission. A shorter
+        // nested timeout would discard the entire batch after a hot swap.
+        let timeout = if frame.is_none() {
+            crate::pipeline::DRAIN_LIMIT
+        } else {
+            Duration::from_millis(250)
+        };
+        *packets = self.out.recv_timeout(timeout).map_err(|e| {
+            if e.is_timeout() {
+                MediaError::Timeout
+            } else {
+                MediaError::Disconnected
+            }
+        })??;
         Ok(())
     }
 }
