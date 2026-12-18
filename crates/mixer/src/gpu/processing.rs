@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use skmix_config::DitherMode;
 use skmix_core::{ColorMatrix, ColorRange, MediaError, PixelFormat, VideoFrame};
 use wgpu::{
     util::{BufferInitDescriptor, DeviceExt},
@@ -33,7 +34,7 @@ fn texture(device: &Device, width: u32, height: u32) -> wgpu::Texture {
     })
 }
 
-fn surface(device: &Device, width: u32, height: u32) -> TextureView {
+pub(super) fn surface(device: &Device, width: u32, height: u32) -> TextureView {
     texture(device, width, height).create_view(&wgpu::TextureViewDescriptor::default())
 }
 
@@ -56,7 +57,7 @@ pub(super) struct Pipelines {
     decode: ComputePipeline,
     horizontal: ComputePipeline,
     vertical: ComputePipeline,
-    pack: [ComputePipeline; 2],
+    pack: [ComputePipeline; 4],
 }
 
 impl Pipelines {
@@ -71,9 +72,19 @@ impl Pipelines {
             pack: [
                 pipeline(device, &pack, "nv12"),
                 pipeline(device, &pack, "nv12_uyvy"),
+                pipeline(device, &pack, "nv12_off"),
+                pipeline(device, &pack, "nv12_uyvy_off"),
             ],
         }
     }
+
+    pub(super) fn nv12(&self, mode: DitherMode) -> &ComputePipeline {
+        &self.pack[pack_index(mode, false)]
+    }
+}
+
+fn pack_index(mode: DitherMode, uyvy: bool) -> usize {
+    2 * usize::from(mode.is_off()) + usize::from(uyvy)
 }
 
 pub(super) fn bindings<const N: usize>(
@@ -97,7 +108,7 @@ pub(super) fn bindings<const N: usize>(
     })
 }
 
-fn dispatch(
+pub(super) fn dispatch(
     pass: &mut ComputePass<'_>,
     program: &ComputePipeline,
     group: &BindGroup,
@@ -264,7 +275,7 @@ impl Source {
 pub(super) struct Surface {
     pub(super) view: Arc<TextureView>,
     writable: TextureView,
-    output: [BindGroup; 2],
+    output: [BindGroup; 4],
     source: Option<Source>,
     dirty: bool,
 }
@@ -356,8 +367,14 @@ impl Surface {
         }
     }
 
-    pub(super) fn pack(&self, pass: &mut ComputePass<'_>, pipelines: &Pipelines, uyvy: bool) {
-        let i = usize::from(uyvy);
+    pub(super) fn pack(
+        &self,
+        pass: &mut ComputePass<'_>,
+        pipelines: &Pipelines,
+        uyvy: bool,
+        mode: DitherMode,
+    ) {
+        let i = pack_index(mode, uyvy);
         dispatch(
             pass,
             &pipelines.pack[i],

@@ -9,9 +9,10 @@ use std::{
     time::Duration,
 };
 
-use skmix_core::MediaError;
+use skmix_core::{MediaError, PixelFormat};
 use wgpu::{Buffer, BufferUsages as Usage, CommandEncoder, Device, MapMode};
 
+use super::blend::StreamFrame;
 use crate::{ProgramFrame, ProgramPools, RenderJob, NV12_BYTES, UYVY_BYTES};
 
 pub(super) const RING: usize = 3;
@@ -125,31 +126,35 @@ impl Timer {
 
 pub(super) struct Readback {
     page: Page,
-    job: Option<RenderJob>,
+    job: Option<(RenderJob, [bool; 2])>,
+    stream: Option<RenderJob>,
 }
 
 impl Readback {
-    pub(super) fn new(device: &Device) -> Self {
+    pub(super) fn new(device: &Device, separate: bool) -> Self {
+        let stream_bytes = if separate { NV12_BYTES as u64 } else { 0 };
         Self {
             page: Page {
                 buffer: buffer(
                     device,
                     "program readback",
-                    PACKED_BYTES + TIMING_BYTES,
+                    PACKED_BYTES + TIMING_BYTES + stream_bytes,
                     Usage::MAP_READ | Usage::COPY_DST,
                 ),
                 status: Arc::new(AtomicU8::new(PENDING)),
             },
             job: None,
+            stream: None,
         }
     }
 
     pub(super) fn copy(
-        &self,
+        &mut self,
         encoder: &mut CommandEncoder,
         packed: &Buffer,
         timer: Option<&Timer>,
         uyvy: bool,
+        stream: Option<StreamFrame<'_>>,
     ) {
         let bytes = if uyvy {
             PACKED_BYTES
@@ -167,10 +172,21 @@ impl Readback {
                 TIMING_BYTES,
             );
         }
+        // Both outputs share one asynchronous mapping and one GPU fence.
+        self.stream = stream.map(|frame| {
+            encoder.copy_buffer_to_buffer(
+                frame.packed,
+                0,
+                &self.page.buffer,
+                bytes + TIMING_BYTES,
+                NV12_BYTES as u64,
+            );
+            frame.job
+        });
     }
 
-    pub(super) fn request(&mut self, job: RenderJob) {
-        self.job = Some(job);
+    pub(super) fn request(&mut self, job: RenderJob, lanes: [bool; 2]) {
+        self.job = Some((job, lanes));
         self.page.remap(MapMode::Read);
     }
 
@@ -183,7 +199,7 @@ impl Readback {
         timer: Option<&Timer>,
         pools: &ProgramPools,
     ) -> Result<ProgramFrame, MediaError> {
-        let job = self.job.take().ok_or(MediaError::Disconnected)?;
+        let (job, lanes) = self.job.take().ok_or(MediaError::Disconnected)?;
         let size = NV12_BYTES + if job.uyvy { UYVY_BYTES } else { 0 };
         let bytes = self.page.buffer.slice(..).get_mapped_range();
         let gpu_ns = timer.and_then(|t| t.elapsed(&bytes[size..size + 16]));
@@ -192,6 +208,29 @@ impl Readback {
             if let Some(uyvy) = uyvy {
                 uyvy.copy_from_slice(&bytes[NV12_BYTES..size]);
             }
+        });
+        let stream = self.stream.take();
+        let frame = frame.and_then(|mut native| {
+            native.nv12_lanes = lanes;
+            let Some(stamp) = stream else {
+                return Ok(native);
+            };
+            let pool = pools.stream_nv12().ok_or(MediaError::Disconnected)?;
+            if let Some(mut dst) = pool.try_acquire() {
+                let start = size + 16;
+                dst.as_mut_slice()
+                    .copy_from_slice(&bytes[start..start + NV12_BYTES]);
+                native.stream_nv12 = Some(stamp.wrap(dst, PixelFormat::Nv12)?);
+            } else {
+                // Never drop or block independent recording on a slow encoder.
+                // Nor substitute its quantizer for the missing stream frame.
+                native.nv12_lanes[0] = false;
+                let drops = pool.stats().acquire_failures;
+                if drops.is_power_of_two() {
+                    tracing::warn!(drops, "stream NV12 pool exhausted");
+                }
+            }
+            Ok(native)
         });
         drop(bytes);
         self.page.buffer.unmap();

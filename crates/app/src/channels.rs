@@ -40,6 +40,7 @@ impl Pools {
             .iter()
             .flat_map(|p| [&p.video, &p.audio])
             .chain([&self.program.nv12, &self.program.uyvy, &self.audio])
+            .chain(self.program.stream_nv12())
             .map(FramePool::stats)
             .fold((0, 0), |(n, f), p| (n + p.in_use, f + p.acquire_failures))
     }

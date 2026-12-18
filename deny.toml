@@ -1,0 +1,33 @@
+# All Rust dependencies, including optional and target-specific packages.
+[advisories]
+version = 2
+unmaintained = "all"
+yanked = "deny"
+# Maintenance-only findings. Keep these visible in the unfiltered cargo audit report.
+# Do not exclude any vulnerability ID.
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste is a transitive macro on other targets. Track upstream replacement." },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is selected by egui. SKMIX loads bundled fonts only." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono formats local recording timestamps. Revisit when changing the recorder or baseline MSRV." },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "MIT", "0BSD",
+    "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0",
+    "Unlicense", "BSL-1.0", "OFL-1.1", "Ubuntu-font-1.0", "WTFPL",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

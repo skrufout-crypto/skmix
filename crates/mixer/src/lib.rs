@@ -1,7 +1,10 @@
 //! Single-clock, four-channel mixer. The engine is also usable without a window or a GPU.
 #![forbid(unsafe_code)]
 
-use std::time::Instant;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 
 use skmix_core::{
     ChannelId, ColorMatrix, ColorRange, FramePool, FrameRate, MediaError, PixelFormat, Pts90k,
@@ -51,12 +54,41 @@ impl RenderJob {
             index
         }
     }
+
+    fn wrap(
+        self,
+        buf: skmix_core::PooledBuffer,
+        pixel_format: PixelFormat,
+    ) -> Result<VideoFrame, MediaError> {
+        let format = VideoFormat {
+            width: WIDTH,
+            height: HEIGHT,
+            pixel_format,
+            color_matrix: ColorMatrix::Bt709,
+            color_range: ColorRange::Limited,
+            source_fps: Some(f64::from(self.fps.fps_num())),
+        };
+        VideoFrame::new(
+            buf.into_shared(),
+            format,
+            BUFFER_ALIGNMENT,
+            self.pts,
+            self.instant,
+            self.sequence,
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct ProgramFrame {
     pub job: RenderJob,
+    /// Lanes requested when submitted, in stream / independent record order.
+    pub nv12_lanes: [bool; 2],
+    /// Full-rate Program. Uses the independent quantizer while REC is active.
     pub nv12: VideoFrame,
+    /// Stream-only quantization, or the result of GPU blend on the second
+    /// tick of a pair, stamped with its first PTS and half-rate sequence.
+    pub stream_nv12: Option<VideoFrame>,
     pub uyvy: Option<VideoFrame>,
     pub gpu_ns: Option<u64>,
 }
@@ -65,6 +97,7 @@ pub struct ProgramFrame {
 pub struct ProgramPools {
     pub nv12: FramePool,
     pub uyvy: FramePool,
+    stream: Arc<OnceLock<FramePool>>,
 }
 
 impl ProgramPools {
@@ -75,7 +108,20 @@ impl ProgramPools {
         Self {
             nv12: FramePool::new("program-nv12", capacity, NV12_BYTES),
             uyvy: FramePool::new("program-uyvy", capacity, UYVY_BYTES),
+            stream: Arc::default(),
         }
+    }
+
+    /// Created once before playback only for separate stream conversions.
+    #[must_use]
+    pub fn stream_nv12(&self) -> Option<&FramePool> {
+        self.stream.get()
+    }
+
+    #[cfg(feature = "gpu")]
+    fn prepare_stream(&self) {
+        self.stream
+            .get_or_init(|| FramePool::new("stream-nv12", self.nv12.stats().capacity, NV12_BYTES));
     }
 
     /// Acquire both leases before touching either plane. A full optional
@@ -113,28 +159,14 @@ impl ProgramPools {
             &mut yuv.as_mut_slice()[..NV12_BYTES],
             packed.as_mut().map(|p| &mut p.as_mut_slice()[..UYVY_BYTES]),
         );
-        let wrap = |buf: skmix_core::PooledBuffer, pixel_format| {
-            let format = VideoFormat {
-                width: WIDTH,
-                height: HEIGHT,
-                pixel_format,
-                color_matrix: ColorMatrix::Bt709,
-                color_range: ColorRange::Limited,
-                source_fps: Some(f64::from(job.fps.fps_num())),
-            };
-            VideoFrame::new(
-                buf.into_shared(),
-                format,
-                BUFFER_ALIGNMENT,
-                job.pts,
-                job.instant,
-                job.sequence,
-            )
-        };
         Ok(ProgramFrame {
             job,
-            nv12: wrap(yuv, PixelFormat::Nv12)?,
-            uyvy: packed.map(|p| wrap(p, PixelFormat::Uyvy422)).transpose()?,
+            nv12_lanes: [true; 2],
+            nv12: job.wrap(yuv, PixelFormat::Nv12)?,
+            stream_nv12: None,
+            uyvy: packed
+                .map(|p| job.wrap(p, PixelFormat::Uyvy422))
+                .transpose()?,
             gpu_ns,
         })
     }

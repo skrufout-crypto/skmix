@@ -8,6 +8,21 @@ use skmix_core::MediaError;
 
 use super::{av, check, Frame, Packet, Time};
 
+#[cfg(windows)]
+mod frames;
+
+#[cfg(windows)]
+extern "C" fn select_loop_format(
+    ctx: *mut av::AVCodecContext,
+    formats: *const av::AVPixelFormat,
+) -> av::AVPixelFormat {
+    let choice = select_format(ctx, formats);
+    // SAFETY: installed only on a live Windows MP4 codec retaining a
+    // frames::Cache. Allocate only when D3D11 occurs in the offer list.
+    unsafe { frames::select(ctx, choice == GPU.1) };
+    choice
+}
+
 type Pix = av::AVPixelFormat;
 type Device = av::AVHWDeviceType;
 
@@ -138,12 +153,16 @@ pub(super) struct Codec {
     pub matrix: av::AVColorSpace,
     pub range: av::AVColorRange,
     pub gpu: bool,
+    // Drop the array after avcodec_free_context has joined every worker.
+    #[cfg(windows)]
+    loop_frames: Option<std::sync::Arc<frames::Cache>>,
 }
 
 impl Codec {
     pub(super) fn open(
         stream: &av::AVStream,
         device: Option<&mut DecodeDevice>,
+        is_mp4: bool,
     ) -> Result<Self, MediaError> {
         // SAFETY: The stream borrows the live probed demuxer. FFmpeg owns and
         // initializes its codec parameters until the next demuxer mutation.
@@ -171,6 +190,8 @@ impl Codec {
         if ctx.is_null() {
             return Err(MediaError::Fatal("could not allocate decoder".into()));
         }
+        #[cfg(not(windows))]
+        let _ = is_mp4;
         let codec = Self {
             ctx,
             index: stream.index,
@@ -182,11 +203,14 @@ impl Codec {
             matrix: parameters.color_space,
             range: parameters.color_range,
             gpu: device.is_some(),
+            #[cfg(windows)]
+            loop_frames: (is_mp4 && device.is_some()).then(std::sync::Arc::default),
         };
         // SAFETY: New context, live parameters. The copy owns all extradata.
         // The channel retains the original device. Its live reference is
         // cloned for ctx, which frees the clone even if open fails. Only
-        // native decoder workers call the stateless format selector.
+        // native decoder workers call the selector. The optional loop cache
+        // is stable and retained through codec teardown.
         let result = unsafe {
             check(
                 av::avcodec_parameters_to_context(ctx, parameters),
@@ -202,6 +226,13 @@ impl Codec {
                     return Err(MediaError::DeviceUnavailable);
                 }
                 (*ctx).get_format = Some(select_format);
+                #[cfg(windows)]
+                if let Some(cache) = &codec.loop_frames {
+                    if (*ctx).opaque.is_null() {
+                        (*ctx).opaque = std::sync::Arc::as_ptr(cache).cast_mut().cast();
+                        (*ctx).get_format = Some(select_loop_format);
+                    }
+                }
             }
             av::avcodec_open2(ctx, decoder, ptr::null_mut())
         };
@@ -269,17 +300,63 @@ pub(super) fn hardware(frame: &Frame) -> bool {
     frame.data().format == GPU.1 as i32
 }
 
-pub(super) fn download(source: &Frame, output: &mut Frame) -> Result<(), MediaError> {
-    // SAFETY: The input holds a decoded GPU surface. output is a distinct,
-    // exclusively owned AVFrame. FFmpeg allocates and owns the staging buffer.
-    let rc = unsafe {
-        av::av_frame_unref(output.0);
-        av::av_hwframe_transfer_data(output.0, source.0, 0)
-    };
-    if rc < 0 {
-        return Err(MediaError::DeviceUnavailable);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    allocation: (i32, i32),
+    visible: (i32, i32),
+    software: i32,
+}
+pub(super) struct Download {
+    frame: Frame,
+    layout: Option<Layout>,
+}
+impl Download {
+    pub(super) fn new() -> Result<Self, MediaError> {
+        Ok(Self {
+            frame: Frame::new()?,
+            layout: None,
+        })
     }
-    Ok(())
+
+    // FFmpeg exposes AVHWFramesContext through an AVBufferRef typed as a byte array.
+    #[allow(clippy::cast_ptr_alignment)]
+    pub(super) fn copy(&mut self, source: &Frame) -> Result<&av::AVFrame, MediaError> {
+        let surface = source.data();
+        // SAFETY: for a received HW frame the reference is kept alive by source. FFmpeg
+        // defines the referent as AVHWFramesContext. Read only the layout, never store its address.
+        let ctx = unsafe {
+            surface.hw_frames_ctx.as_ref().and_then(|r| {
+                let pointer = r.data.cast::<av::AVHWFramesContext>();
+                if pointer.is_aligned() {
+                    pointer.as_ref()
+                } else {
+                    None
+                }
+            })
+        }
+        .ok_or(MediaError::DeviceUnavailable)?;
+        let current = Layout {
+            allocation: (ctx.width, ctx.height),
+            visible: (surface.width, surface.height),
+            software: ctx.sw_format as i32,
+        };
+        let destination = self.frame.0;
+        // SAFETY: only this decoder uses the destination. Reuse an FFmpeg-allocated frame
+        // only if both the padded and visible dimensions and format match and it is writable.
+        // On changes the library selects the transfer format and owns the new allocation.
+        let status = unsafe {
+            if self.layout != Some(current) || av::av_frame_is_writable(destination) != 1 {
+                av::av_frame_unref(destination);
+            }
+            av::av_hwframe_transfer_data(destination, source.0, 0)
+        };
+        if status < 0 {
+            self.layout = None;
+            return Err(MediaError::DeviceUnavailable);
+        }
+        self.layout = Some(current);
+        Ok(self.frame.data())
+    }
 }
 
 #[cfg(test)]

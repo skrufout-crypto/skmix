@@ -44,6 +44,10 @@ pub enum ControlCommand {
     StartOutput(OutputId),
     StopOutput(OutputId),
     RequestEncoderKeyframe,
+    /// Reconfigure the shared video lane only. Audio and output routes stay live.
+    SetStreamBitrateKbps(u32),
+    /// Change the independent recorder. Shared recording follows the stream.
+    SetRecordBitrateKbps(u32),
 }
 
 #[derive(Debug, Clone)]

@@ -37,6 +37,10 @@ pub trait MixerSink: Send {
     fn wants_nv12(&self) -> bool {
         true
     }
+    /// Separate demand for stream and independent REC, sampled at submission.
+    fn nv12_lanes(&self) -> [bool; 2] {
+        [self.wants_nv12(); 2]
+    }
     /// Ask the session to use idle time for early delivery to a scheduled output.
     fn early_delivery(&self) -> bool {
         false
@@ -154,6 +158,8 @@ impl MixerSession {
             ControlCommand::SetOutputAudioBus(_, _)
             | ControlCommand::StartOutput(_)
             | ControlCommand::StopOutput(_)
+            | ControlCommand::SetStreamBitrateKbps(_)
+            | ControlCommand::SetRecordBitrateKbps(_)
             | ControlCommand::RequestEncoderKeyframe => return Err(MediaError::UnsupportedFormat),
             _ => self.audio.command(command)?,
         }
@@ -174,6 +180,24 @@ impl MixerSession {
         for frames in self.audio.buses().try_iter() {
             self.delivered_audio = Some(frames[0].pts);
             sink.audio_buses(frames);
+        }
+        Ok(())
+    }
+
+    /// Exercise the selected mixer and discard private pre-roll frames before time zero.
+    /// # Errors
+    /// Fails if streaming has begun or the backend cannot retire its pre-roll.
+    pub fn warm_up(&mut self, sink: &mut impl MixerSink) -> Result<(), MediaError> {
+        if self.clock.is_some() {
+            return Err(MediaError::InvalidConfig("clock already started".into()));
+        }
+        if let Some(flag) = sink.wants_uyvy() {
+            self.engine.set_uyvy(flag);
+        }
+        self.engine.prime(&self.inputs, sink.nv12_lanes())?;
+        #[cfg(feature = "gpu")]
+        if let Some(views) = self.engine.initial_views() {
+            sink.views(views);
         }
         Ok(())
     }
@@ -209,7 +233,7 @@ impl MixerSession {
         }
         let job = self
             .engine
-            .render_for(tick, &self.inputs, sink.wants_nv12())?;
+            .render_for(tick, &self.inputs, sink.nv12_lanes())?;
         self.audio
             .tick(tick, self.engine.metrics().slates.map(|lost| !lost))?;
         #[cfg(feature = "gpu")]
@@ -345,6 +369,8 @@ impl MixerThread {
             ControlCommand::SetOutputAudioBus(_, _)
                 | ControlCommand::StartOutput(_)
                 | ControlCommand::StopOutput(_)
+                | ControlCommand::SetStreamBitrateKbps(_)
+                | ControlCommand::SetRecordBitrateKbps(_)
                 | ControlCommand::RequestEncoderKeyframe
         ) {
             return Err(MediaError::UnsupportedFormat);

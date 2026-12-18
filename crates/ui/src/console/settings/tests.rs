@@ -5,6 +5,24 @@ use skmix_core::{AudioBusId, ChannelId, ControlCommand, OutputId, OutputStatus};
 use super::{devices, Console, Frame, Tab};
 use crate::{Action, Devices};
 
+#[test]
+fn confirmed_rate_updates_an_open_draft_without_erasing_operator_edits() {
+    let mut operator = Console::new(AppConfig::default());
+    operator.settings(true);
+    let editor = operator.settings.as_mut().unwrap();
+    editor.draft.audio.aac_bitrate_kbps = 320;
+    let mut accepted = operator.config.clone();
+    accepted.encode.stream.set_bitrate_kbps(4400).unwrap();
+    operator.restore(accepted);
+    let editor = operator.settings.as_mut().unwrap();
+    assert_eq!(editor.draft.encode.stream.bitrate_kbps, 4400);
+    assert_eq!(editor.draft.audio.aac_bitrate_kbps, 320);
+    editor.draft.encode.stream.set_bitrate_kbps(5200).unwrap();
+    operator.restore(operator.config.clone());
+    let editor = operator.settings.as_ref().unwrap();
+    assert_eq!(editor.draft.encode.stream.bitrate_kbps, 5200);
+}
+
 fn frame(ctx: &Context, operator: &mut Console, key: Option<Key>) -> FullOutput {
     let events = key.map_or_else(Vec::new, |key| {
         [true, false]

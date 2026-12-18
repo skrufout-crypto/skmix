@@ -5,6 +5,7 @@ use skmix_config::VideoBackend;
 use skmix_core::{EncodedPacket, FrameRate, Pts90k};
 use std::{
     collections::VecDeque,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -60,6 +61,8 @@ pub(super) struct Meter {
     window: Vec<u32>,
     bytes: u64,
     measured: Instant,
+    rate: RollingRate,
+    rejected: u64,
     pending: VecDeque<(Pts90k, Instant, u64)>,
     audio: VecDeque<aac::Unit>,
     origin: Option<Pts90k>,
@@ -76,6 +79,8 @@ impl Meter {
         Self {
             stats: EncoderStats {
                 backend: Some(backend),
+                effective: Some(Arc::clone(video.published_profile())),
+                target_kbps: video.bitrate_kbps(),
                 active: true,
                 aac: audio.name,
                 degraded: video.degraded(),
@@ -91,7 +96,36 @@ impl Meter {
             last_dts: None,
             bytes: 0,
             measured: Instant::now(),
+            rate: RollingRate::default(),
+            rejected: 0,
             overloaded: false,
+        }
+    }
+
+    pub fn reject_rate(&mut self) {
+        self.rejected += 1;
+    }
+
+    pub fn sync_rate(&mut self, video: &VideoEncoder) {
+        let s = &mut self.stats;
+        s.pending = video.reconfig_pending();
+        s.reconfig_failures = self.rejected + video.reconfig_failures();
+        // Every accepted reconfiguration publishes a new immutable profile.
+        // A VBV-only edit or TS-to-shared handover may keep both rate and mode.
+        let profile = video.published_profile();
+        if s.effective
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, profile))
+        {
+            if s.target_kbps != video.bitrate_kbps() {
+                s.changes += 1;
+            }
+            s.target_kbps = video.bitrate_kbps();
+            s.reconfig_mode = video.reconfig_mode();
+            s.backend = Some(video.backend());
+            s.degraded = video.degraded();
+            s.effective = Some(Arc::clone(profile));
+            tracing::info!(target=s.target_kbps, mode=?s.reconfig_mode, "video profile updated");
         }
     }
 
@@ -176,7 +210,9 @@ impl Meter {
             self.drain_audio(lane, packet.dts);
         }
         self.last_dts = Some(packet.dts);
-        self.bytes += packet.data.len() as u64;
+        let bytes = packet.data.len() as u64;
+        self.bytes += bytes;
+        self.stats.actual_kbps = self.rate.push(packet.dts.0, packet.duration_90k, bytes);
         lane.emit(&std::sync::Arc::new(packet), None);
     }
 
@@ -197,8 +233,62 @@ impl Meter {
     }
 }
 
+/// Measure video bytes over the last two seconds of the decode timeline.
+/// Wall-clock bursts during a flush and audio packets never enter this meter.
+struct RollingRate {
+    packets: VecDeque<(i64, u64)>,
+    bytes: u64,
+    first: Option<i64>,
+}
+
+impl Default for RollingRate {
+    fn default() -> Self {
+        Self {
+            packets: VecDeque::with_capacity(121),
+            bytes: 0,
+            first: None,
+        }
+    }
+}
+
+impl RollingRate {
+    fn push(&mut self, dts: i64, duration: i64, bytes: u64) -> u32 {
+        let first = *self.first.get_or_insert(dts);
+        let boundary = dts.saturating_sub(180_000);
+        while self.packets.front().is_some_and(|(t, _)| *t <= boundary) || self.packets.len() >= 120
+        {
+            if let Some((_, size)) = self.packets.pop_front() {
+                self.bytes -= size;
+            }
+        }
+        self.packets.push_back((dts, bytes));
+        self.bytes += bytes;
+        let ticks = dts
+            .saturating_sub(first)
+            .saturating_add(duration)
+            .clamp(1, 180_000);
+        let ticks = u64::try_from(ticks).unwrap_or(1);
+        u32::try_from((self.bytes * 720 + ticks / 2) / ticks).unwrap_or(u32::MAX)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rolling_rate_uses_two_seconds_of_video_time() {
+        let mut r = super::RollingRate::default();
+        for n in 0..100 {
+            assert_eq!(r.push((n - 2) * 1800, 1800, 20_000), 8000);
+        }
+        for n in 100..200 {
+            assert_eq!(
+                r.push((n - 2) * 1800, 1800, 10_000),
+                8000 - 40 * u32::try_from(n - 99).unwrap()
+            );
+        }
+        assert_eq!(r.packets.len(), 100);
+    }
+
     use super::Histogram;
 
     #[test]

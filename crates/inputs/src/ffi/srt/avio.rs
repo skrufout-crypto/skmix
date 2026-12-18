@@ -14,6 +14,10 @@ use skmix_core::MediaError;
 
 use super::{SrtSocket, SrtStats};
 
+// A publisher can wait for an IDR before emitting the first TS packet.
+// Cover a one-second GOP plus the negotiated playout delay, within the
+// existing demux probe deadline. Stop is still checked after each socket poll.
+const FIRST_PAYLOAD_TIMEOUT: Duration = Duration::from_millis(1500);
 const IDLE_TIMEOUT: Duration = Duration::from_millis(400);
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -22,6 +26,7 @@ struct Reader {
     stop: Arc<AtomicBool>,
     stats: Arc<Mutex<SrtStats>>,
     last_sample: Instant,
+    retransmitted: u64,
     // Live SRT payloads are at most 1456 bytes. FFmpeg may ask for fewer
     // than a message, so keep its remaining bytes until the next callback.
     message: [u8; 2048],
@@ -33,6 +38,13 @@ struct Reader {
 impl Reader {
     fn fill(&mut self) -> Result<(), i32> {
         let started = Instant::now();
+        // end is zero only before the first nonempty datagram. Consuming a
+        // message advances offset without clearing end.
+        let timeout = if self.end == 0 {
+            FIRST_PAYLOAD_TIMEOUT
+        } else {
+            IDLE_TIMEOUT
+        };
         loop {
             if self.stop.load(Ordering::Acquire) {
                 return Err(av::AVERROR_EXIT);
@@ -45,7 +57,10 @@ impl Reader {
                     self.offset = 0;
                     self.end = n;
                     if self.last_sample.elapsed() >= SAMPLE_INTERVAL {
-                        if let Some(sample) = self.socket.stats() {
+                        // Native sampling resets pktRcvRetrans. Preserve the running
+                        // total even if a concurrent reader owns the snapshot.
+                        if let Some(sample) = self.socket.stats(self.retransmitted) {
+                            self.retransmitted = sample.retransmitted_total;
                             if let Ok(mut stats) = self.stats.try_lock() {
                                 *stats = sample;
                                 self.last_sample = Instant::now();
@@ -54,7 +69,7 @@ impl Reader {
                     }
                     return Ok(());
                 }
-                Err(MediaError::Timeout) if started.elapsed() < IDLE_TIMEOUT => {}
+                Err(MediaError::Timeout) if started.elapsed() < timeout => {}
                 Err(MediaError::Timeout) => return Err(av::AVERROR(libc::ETIMEDOUT)),
                 Err(_) => return Err(av::AVERROR_EOF),
             }
@@ -113,6 +128,7 @@ impl Avio {
             stop,
             stats,
             last_sample: Instant::now(),
+            retransmitted: 0,
             message: [0; 2048],
             offset: 0,
             end: 0,

@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use skmix_config::ProjectConfig;
+use skmix_config::{DitherMode, EncodeConfig, ProjectConfig, StreamFpsMode};
 use skmix_core::{
     ChannelId, ClockTick, ColorMatrix, ColorRange, FramePool, FrameRate, InputMetrics,
     InputReceiver, InputStatus, MediaError, MixerMetrics, PixelFormat, Pts90k, TelemetrySnapshot,
@@ -234,6 +234,59 @@ impl MixerEngine {
         })
     }
 
+    /// Configure stream timing while retaining the legacy ordered quantizer
+    /// on both lanes. The application uses [`Self::with_encode`] instead.
+    ///
+    /// # Errors
+    /// Rejects an invalid project rate, changes after startup, or unavailable
+    /// GPU blending. Never silently substitute decimation for blending.
+    pub fn with_stream_fps_mode(self, mode: StreamFpsMode) -> Result<Self, MediaError> {
+        self.configure_video(mode, [DitherMode::StaticOrdered; 2])
+    }
+
+    /// Apply cadence and both GPU quantizers before the first submission.
+    /// The CPU fallback keeps its existing color conversion.
+    ///
+    /// # Errors
+    /// Rejects invalid timing, changes after startup or unavailable GPU blending.
+    pub fn with_encode(self, config: &EncodeConfig) -> Result<Self, MediaError> {
+        self.configure_video(
+            config.stream_fps_mode,
+            [config.stream_dither, config.record_dither],
+        )
+    }
+
+    fn configure_video(
+        mut self,
+        mode: StreamFpsMode,
+        dither: [DitherMode; 2],
+    ) -> Result<Self, MediaError> {
+        if self.last_job.is_some() || self.pending != 0 {
+            return Err(MediaError::InvalidConfig(
+                "configure stream cadence before rendering".into(),
+            ));
+        }
+        if !mode.supports(self.fps) {
+            return Err(MediaError::InvalidConfig(
+                "half-rate streaming requires a 50p or 60p project".into(),
+            ));
+        }
+        let blend = mode == StreamFpsMode::HalfRateBlend;
+        match &mut self.backend {
+            Backend::Cpu(_) if blend => {
+                return Err(MediaError::InvalidConfig(
+                    "HalfRateBlend requires the GPU mixer, use HalfRateDecimate on CPU".into(),
+                ));
+            }
+            Backend::Cpu(_) => {
+                let _ = dither;
+            }
+            #[cfg(feature = "gpu")]
+            Backend::Gpu(gpu) => gpu.set_stream(mode, dither, &self.pools)?,
+        }
+        Ok(self)
+    }
+
     pub fn cut(&mut self, channel: ChannelId) {
         self.program = channel;
     }
@@ -397,15 +450,60 @@ impl MixerEngine {
         tick: ClockTick,
         inputs: &[InputReceiver; 4],
     ) -> Result<Option<RenderJob>, MediaError> {
-        self.render_for(tick, inputs, true)
+        self.render_for(tick, inputs, [true; 2])
+    }
+
+    // Touch all transfer pages, actual source layouts and shaders before creating
+    // the master grid. No packets or audio frames are sent to consumers here.
+    pub(super) fn prime(
+        &mut self,
+        inputs: &[InputReceiver; 4],
+        lanes: [bool; 2],
+    ) -> Result<(), MediaError> {
+        let start = Instant::now();
+        for index in 0_u32..6 {
+            let time = Instant::now();
+            let tick = ClockTick {
+                frame_index: u64::from(index),
+                pts: Pts90k(i64::from(index) * self.fps.pts_increment_90khz()),
+                scheduled_instant: time,
+                target_instant: time,
+                actual_instant: time,
+                lateness_us: 0,
+                missed_ticks: 0,
+            };
+            self.render_for(tick, inputs, lanes)?
+                .ok_or(MediaError::QueueFull)?;
+            while self.pending != 0 {
+                drop(self.poll()?);
+                if start.elapsed() > Duration::from_secs(8) {
+                    return Err(MediaError::Fatal("mixer initialization timed out".into()));
+                }
+                if self.pending != 0 {
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            }
+            if index < 5 {
+                std::thread::sleep(Duration::from_nanos(self.fps.frame_duration_ns()));
+            }
+        }
+        let slates = self.metrics.slates;
+        self.metrics = MixerMetrics {
+            slates,
+            ..MixerMetrics::default()
+        };
+        self.gpu_time = Window::new();
+        self.last_job = None;
+        Ok(())
     }
 
     pub(super) fn render_for(
         &mut self,
         tick: ClockTick,
         inputs: &[InputReceiver; 4],
-        nv12: bool,
+        lanes: [bool; 2],
     ) -> Result<Option<RenderJob>, MediaError> {
+        let nv12 = lanes.contains(&true);
         let capacity = match &mut self.backend {
             Backend::Cpu(_) => 1,
             #[cfg(feature = "gpu")]
@@ -438,7 +536,7 @@ impl MixerEngine {
             #[cfg(feature = "gpu")]
             Backend::Gpu(gpu) => {
                 let readback = nv12 || job.uyvy;
-                let submitted = gpu.submit_for(job, readback);
+                let submitted = gpu.submit_for(job, readback, lanes);
                 if submitted.is_ok() && readback {
                     // UYVY is the second plane in the combined packed buffer.
                     self.metrics.nv12_readbacks += 1;

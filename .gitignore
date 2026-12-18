@@ -22,7 +22,7 @@
 *.wav
 *.png
 
-# Sessions and secrets are local. Only the two generated samples are public.
+# Sessions and secrets are local. Public profiles are checked in the index.
 *.toml
 *.json
 *.json5
@@ -49,6 +49,14 @@ recordings/
 !/Cargo.toml
 !/crates/*/Cargo.toml
 !/.github/workflows/ci.yml
+!/.github/workflows/portable.yml
+!/packaging/profiles/01_quick_smoke.toml
+!/packaging/profiles/02_weak_pc_profile.toml
+!/packaging/profiles/03_soak_8h.toml
+!/packaging/profiles/04_hardware_sdi_uvc.toml
+!/deny.toml
+*.dmp
+*.jsonl
 /configs/*
 !/configs/default_sports_1080p50.toml
 !/configs/default_sports_1080p60.toml
@@ -91,3 +99,4 @@ include/
 !/native/decklink_shim/decklink_shim.h
 !/native/aja_shim/aja_shim.h
 !/native/skmix_sdi.h
+__pycache__/

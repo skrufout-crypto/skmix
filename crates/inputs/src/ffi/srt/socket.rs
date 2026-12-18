@@ -232,7 +232,7 @@ impl SrtSocket {
             .ok_or(MediaError::SignalLost)
     }
 
-    pub(super) fn stats(&self) -> Option<SrtStats> {
+    pub(super) fn stats(&self, retransmitted: u64) -> Option<SrtStats> {
         // SAFETY: SRT_TRACEBSTATS is a C numeric record. Zero is valid for
         // every field. The live socket writes the record synchronously and
         // resets only interval counters. Totals remain cumulative.
@@ -250,6 +250,10 @@ impl SrtSocket {
             loss_pct: 100.0 * lost / (received + lost).max(1.0),
             mbps: sample.mbpsRecvRate,
             packets: sample.pktRecvTotal,
+            loss_total: sample.pktRcvLossTotal,
+            late_drop_total: sample.pktRcvDropTotal,
+            retransmitted_total: retransmitted
+                .saturating_add(u64::from(sample.pktRcvRetrans.max(0).unsigned_abs())),
         })
     }
 }

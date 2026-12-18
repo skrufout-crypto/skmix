@@ -5,10 +5,14 @@
 
 mod channels;
 mod controller;
+pub mod logging;
+#[cfg(all(windows, feature = "mem-diag"))]
+mod memory;
 mod monitor;
 mod program;
 #[cfg(feature = "lab")]
 mod rehearsal;
+mod resources;
 #[cfg(feature = "gui")]
 mod window;
 

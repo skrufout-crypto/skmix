@@ -189,11 +189,11 @@ pub fn preflight() {
     let start = Instant::now();
     while timeline
         .video
-        .is_none_or(|(seq, _)| seq < FRAMES_PER_LOOP + 5)
+        .is_none_or(|(seq, _)| seq < 2 * FRAMES_PER_LOOP + 5)
     {
         timeline.poll(&receiver);
         assert!(
-            start.elapsed() < Duration::from_secs(12),
+            start.elapsed() < Duration::from_secs(18),
             "{:?}",
             receiver.status()
         );
@@ -211,11 +211,11 @@ pub fn preflight() {
         timeline.max_av,
         monitor.sample()
     );
-    assert_eq!(loops, 1);
-    assert_eq!(timeline.seams, 1);
-    assert_eq!(timeline.audio_seams, 1);
+    assert_eq!(loops, 2);
+    assert_eq!(timeline.seams, 2);
+    assert_eq!(timeline.audio_seams, 2);
     assert_eq!(timeline.bad_steps + timeline.backwards, 0);
-    assert!(timeline.samples > 240_000);
+    assert!(timeline.samples > 480_000);
     assert!(timeline.max_sample_offset <= 1);
     assert!(timeline.max_av <= 3600);
     assert!(stopped <= STOP_LIMIT);

@@ -72,7 +72,7 @@ fn check_view_pages(gpu: &mut GpuBackend) {
     assert_eq!(gpu.capacity(false), VIEW_PAGES);
     for seq in 0..VIEW_PAGES {
         gpu.upload(0, &frame).unwrap();
-        gpu.submit_for(job(seq as u64), false).unwrap();
+        gpu.submit_for(job(seq as u64), false, [false; 2]).unwrap();
     }
     assert!(matches!(gpu.upload(0, &frame), Err(MediaError::QueueFull)));
     assert_eq!(gpu.capacity(true), RING);
@@ -88,9 +88,9 @@ fn check_view_pages(gpu: &mut GpuBackend) {
 
 fn check_gpu_only_transition(gpu: &mut GpuBackend) {
     let pools = ProgramPools::new(1);
-    gpu.submit_for(job(7), false).unwrap();
+    gpu.submit_for(job(7), false, [false; 2]).unwrap();
     gpu.submit(job(8)).unwrap();
-    gpu.submit_for(job(9), false).unwrap();
+    gpu.submit_for(job(9), false, [false; 2]).unwrap();
     let frame = wait(gpu, &pools).unwrap();
     assert_eq!(frame.job.sequence, 8);
     assert!(frame.uyvy.is_some());
@@ -265,4 +265,112 @@ fn check_ring(gpu: &mut GpuBackend) {
     assert_eq!(wait(gpu, &pools).unwrap().job.sequence, 2);
     assert!(wait(gpu, &pools).unwrap().uyvy.is_none());
     assert!(gpu.poll(&pools).unwrap().is_none());
+}
+
+fn fractional_v210() -> VideoFrame {
+    let format = VideoFormat {
+        width: crate::WIDTH,
+        height: crate::HEIGHT,
+        pixel_format: PixelFormat::V210,
+        color_matrix: ColorMatrix::Bt709,
+        color_range: ColorRange::Limited,
+        source_fps: None,
+    };
+    let size = format.compute_layout(1).unwrap().total_bytes;
+    let mut dst = FramePool::new("source", 1, size).try_acquire().unwrap();
+    let word = |a: u32, b: u32, c: u32| a | (b << 10) | (c << 20);
+    // Constant Y 100.75, U 122.75, V 130.75 in 8-bit units. Stay clear
+    // of half-way ties after the intermediate round to RGBA16F.
+    let group = [
+        word(491, 403, 523),
+        word(403, 491, 403),
+        word(523, 403, 491),
+        word(403, 523, 403),
+    ];
+    for pixels in dst.as_mut_slice().chunks_exact_mut(16) {
+        pixels.copy_from_slice(bytemuck::cast_slice(&group));
+    }
+    VideoFrame::new(dst.into_shared(), format, 1, Pts90k(0), Instant::now(), 0).unwrap()
+}
+
+fn check_quantizer(frame: &VideoFrame, mode: DitherMode) {
+    let data = frame.buffer.as_slice();
+    let uv = &data[frame.plane_offsets[1]..];
+    if mode.is_ordered() {
+        assert_eq!(&data[..4], &[100, 101, 100, 101]);
+        assert_eq!(&uv[..4], &[122, 130, 123, 131]);
+    } else {
+        assert_eq!(&data[..8], &[101; 8]);
+        assert_eq!(&uv[..4], &[123, 131, 123, 131]);
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware GPU"]
+fn gpu_dither_is_static_and_lanes_follow_readback_metadata() {
+    use DitherMode::{Off, StaticOrdered};
+    let mut gpu = GpuBackend::new().unwrap();
+    gpu.upload(0, &fractional_v210()).unwrap();
+    for modes in [
+        [Off, StaticOrdered],
+        [StaticOrdered, Off],
+        [Off; 2],
+        [StaticOrdered; 2],
+    ] {
+        let [stream, record] = modes;
+        let pools = ProgramPools::new(1);
+        gpu.set_stream(StreamFpsMode::ProjectNative, modes, &pools)
+            .unwrap();
+        let samples = [[true, true], [true, false], [false, true]];
+        for (i, lanes) in samples.into_iter().enumerate() {
+            gpu.submit_for(job(i as u64 * 2), true, lanes).unwrap();
+        }
+        for lanes in samples {
+            let frame = wait(&mut gpu, &pools).unwrap();
+            assert_eq!(frame.nv12_lanes, lanes);
+            assert_eq!(
+                &frame.uyvy.unwrap().buffer.as_slice()[..4],
+                &[122, 100, 130, 101]
+            );
+            check_quantizer(&frame.nv12, if lanes[1] { record } else { stream });
+            assert_eq!(
+                frame.stream_nv12.is_some(),
+                stream != record && lanes == [true; 2]
+            );
+            if let Some(alternate) = frame.stream_nv12 {
+                assert_eq!(alternate.pts, frame.nv12.pts);
+                check_quantizer(&alternate, stream);
+            }
+        }
+        assert_eq!(pools.nv12.stats().in_use, 0);
+        if let Some(pool) = pools.stream_nv12() {
+            assert_eq!(pool.stats().in_use, 0);
+            assert_eq!(pool.stats().total_acquires, 1);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware GPU"]
+fn gpu_stream_pool_pressure_and_decimation_keep_recording_intact() {
+    let mut gpu = GpuBackend::new().unwrap();
+    let pools = ProgramPools::new(1);
+    let modes = [DitherMode::Off, DitherMode::StaticOrdered];
+    gpu.set_stream(StreamFpsMode::HalfRateDecimate, modes, &pools)
+        .unwrap();
+    gpu.upload(0, &fractional_v210()).unwrap();
+    gpu.submit(job(0)).unwrap();
+    let held = wait(&mut gpu, &pools).unwrap().stream_nv12.unwrap();
+    check_quantizer(&held, modes[0]);
+    for i in [1, 2] {
+        gpu.submit(job(i)).unwrap();
+        let frame = wait(&mut gpu, &pools).unwrap();
+        assert_eq!(frame.nv12_lanes, [i == 1, true]);
+        assert!(frame.stream_nv12.is_none());
+        check_quantizer(&frame.nv12, modes[1]);
+    }
+    drop(held);
+    let stats = pools.stream_nv12().unwrap().stats();
+    assert_eq!(stats.acquire_failures, 1);
+    assert_eq!(stats.in_use, 0);
 }

@@ -110,6 +110,8 @@ impl Feed {
             self.pools.program.clone(),
             false,
         )
+        .unwrap()
+        .with_encode(&cfg.encode)
         .unwrap();
         if cfg.outputs.ndi.enabled {
             // Wait for DX12 pipeline creation before connecting the loopback
@@ -240,7 +242,9 @@ impl Feed {
             };
             self.video(ProgramFrame {
                 job,
+                nv12_lanes: [true; 2],
                 nv12,
+                stream_nv12: None,
                 uyvy: None,
                 gpu_ns: None,
             });
@@ -259,6 +263,10 @@ impl Feed {
 }
 
 impl MixerSink for Feed {
+    fn nv12_lanes(&self) -> [bool; 2] {
+        self.sink.nv12_lanes()
+    }
+
     fn wants_uyvy(&self) -> Option<bool> {
         self.sink.wants_uyvy()
     }

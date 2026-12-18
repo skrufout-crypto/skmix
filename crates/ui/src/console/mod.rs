@@ -1,3 +1,5 @@
+mod bitrate;
+pub(crate) mod lab;
 mod profiles;
 mod settings;
 mod sound;
@@ -8,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use egui::{vec2, CentralPanel, Context, Event, Key, Rect, Ui};
 use outputs::hdmi_out::HdmiMonitor;
-use skmix_config::{AppConfig, InputChannelConfig, OutputsConfig};
+use skmix_config::{AppConfig, InputChannelConfig, OutputsConfig, StreamFpsMode};
 use skmix_core::{ChannelId, ControlCommand, OutputId, OutputStatus};
 use widgets::{
     cell, clock, edge, key, left, number, BACK, BLUE, BORDER, DIM, FACE, HEAD, INK, PANEL,
@@ -23,6 +25,7 @@ pub(crate) struct Console {
     /// Connection parameters pinned at Start. The session can already
     /// describe the next connection while the previous one is on air.
     started: OutputsConfig,
+    stream_mode: StreamFpsMode,
     pub monitors: Vec<HdmiMonitor>,
     pub adapter_name: String,
     pub actions: Vec<Action>,
@@ -31,12 +34,16 @@ pub(crate) struct Console {
     notice: Option<(String, Instant)>,
     live: Option<Instant>,
     stop: StopGuard,
+    bitrate: bitrate::RateBar,
+    #[cfg(feature = "lab")]
+    pub(crate) rehearsal: Option<lab::Rehearsal>,
 }
 
 impl Console {
     pub fn new(config: AppConfig) -> Self {
         Self {
             started: config.outputs.clone(),
+            stream_mode: config.encode.stream_fps_mode,
             config,
             monitors: Vec::new(),
             adapter_name: String::new(),
@@ -46,6 +53,9 @@ impl Console {
             notice: None,
             live: None,
             stop: StopGuard::default(),
+            bitrate: bitrate::RateBar::default(),
+            #[cfg(feature = "lab")]
+            rehearsal: lab::Rehearsal::requested(),
         }
     }
 
@@ -78,6 +88,23 @@ impl Console {
 
     pub fn notify(&mut self, message: String) {
         self.notice = Some((message, Instant::now()));
+    }
+
+    /// An acknowledgement can arrive while a different settings tab is open.
+    /// Don't let Save resurrect a previous rate if that profile was untouched.
+    pub fn restore(&mut self, config: AppConfig) {
+        if let Some(editor) = &mut self.settings {
+            let draft = &mut editor.draft.encode;
+            if draft.stream == self.config.encode.stream {
+                draft.stream.clone_from(&config.encode.stream);
+            }
+            if draft.recording_mode == self.config.encode.recording_mode {
+                draft
+                    .recording_mode
+                    .clone_from(&config.encode.recording_mode);
+            }
+        }
+        self.config = config;
     }
 
     pub fn settings(&mut self, open: bool) {
@@ -189,7 +216,7 @@ impl Console {
         }
     }
 
-    fn dashboard(&mut self, ui: &Ui, frame: &Frame) {
+    fn dashboard(&mut self, ui: &mut Ui, frame: &Frame) {
         let rect = ui.max_rect();
         let width = (rect.width() - 28.)
             .min((rect.height() - 400.) * 3.55 + 60.)
@@ -226,11 +253,22 @@ impl Console {
         let bar = cell(x + 93., y + 13., 1., 22.);
         ui.painter().rect_filled(bar, 0, BORDER);
         let snap = &frame.snapshot;
-        let mode = format!(
-            "1080p{}     /     BT.709     /     48 kHz",
-            snap.clock.fps.fps_num()
-        );
-        left(ui, cell(x + 110., y, 264., 48.), mode, 15., DIM);
+        let stream = self.stream_mode.output_fps(snap.clock.fps).fps_num();
+        let project = snap.clock.fps.fps_num();
+        let details = "Program и поток H.264 · BT.709 · 48 кГц";
+        let (mode, color, tooltip) = match self.stream_mode {
+            StreamFpsMode::ProjectNative => (format!("1080p{project} / Native {stream}p"), DIM, details),
+            StreamFpsMode::HalfRateDecimate => (format!("1080p{project} / Decimate {stream}p"), DIM, details),
+            StreamFpsMode::HalfRateBlend => (
+                format!("1080p{project} / Blend {stream}p · эксперимент"),
+                widgets::AMBER,
+                "Активен экспериментальный GPU Blend из старой сессии. В разделе «Кодирование и качество» выберите Native или Decimate, сохраните настройки и перезапустите SKMIX.",
+            ),
+        };
+        let area = cell(x + 110., y, 264., 48.);
+        left(ui, area, mode, 15., color);
+        ui.interact(area, ui.id().with("stream-mode"), egui::Sense::hover())
+            .on_hover_text(tooltip);
         if let Some((message, _)) = self
             .notice
             .as_ref()
@@ -262,15 +300,15 @@ impl Console {
             14.,
             DIM,
         );
-        if key(
+        let settings = key(
             ui,
             cell(right - 108., y + 8., 108., 32.),
             "settings",
             "Настройки",
             None,
-        )
-        .clicked()
-        {
+        );
+        lab::mark(&settings, "settings");
+        if settings.clicked() {
             self.settings(true);
         }
     }

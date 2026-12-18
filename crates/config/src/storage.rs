@@ -13,7 +13,7 @@ use std::{
 
 use thiserror::Error;
 
-use crate::{sports_template, AppConfig, ConfigError, FrameRate};
+use crate::{sports_template, AppConfig, ConfigError, FrameRate, StreamFpsMode};
 
 #[derive(Debug)]
 pub struct LoadedConfig {
@@ -121,7 +121,15 @@ fn retry_io<T>(operation: impl Fn() -> io::Result<T>) -> io::Result<T> {
 }
 
 fn read(path: &Path, format: Format) -> Result<AppConfig, ConfigStorageError> {
-    format.decode(&retry_io(|| fs::read(path))?)
+    let config = format.decode(&retry_io(|| fs::read(path))?)?;
+    // Warn on session load, including backup recovery. The backup validation
+    // during an unrelated save goes through Format::decode directly.
+    if config.encode.stream_fps_mode == StreamFpsMode::HalfRateBlend {
+        tracing::warn!(
+            "Loaded experimental HalfRateBlend from a saved session. Moving objects may show double contours. Select Native or Decimate and restart SKMIX for standard operation."
+        );
+    }
+    Ok(config)
 }
 
 /// Read and validate exactly one file, as required by the validation CLI.

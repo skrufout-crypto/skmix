@@ -32,6 +32,8 @@ jobs:
         run: bash .githooks/pre-commit
       - name: Check the Rust safety boundary and list native calls
         run: python scripts/check_inputs_ffi.py
+      - name: Check the isolated RTMP link model and byte integrity
+        run: python scripts/test_rtmp_wan.py
       - name: Install Rust and quality tools
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable
@@ -83,8 +85,7 @@ jobs:
       - name: Install system FFmpeg and bindgen prerequisites
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libasound2-dev linux-libc-dev libwayland-dev libxkbcommon-dev libx11-dev
+          bash scripts/ci_ubuntu_media.sh
       - name: Install pinned shared FFmpeg and libclang
         if: runner.os == 'Windows'
         shell: pwsh
@@ -118,9 +119,6 @@ jobs:
         run: cargo test --locked --workspace --no-default-features --features encode/gpl-codecs,outputs/ffmpeg -- --nocapture
       - run: cargo clippy --locked --workspace --all-targets --no-default-features --features inputs/capture -- -D warnings
       - run: cargo test --locked --workspace --no-default-features --features inputs/capture -- --nocapture
-      - name: Install system libsrt with OpenSSL
-        if: runner.os == 'Linux'
-        run: sudo apt-get install -y --no-install-recommends libsrt-openssl-dev libssl-dev
       - name: Extract the pinned Haivision SRT SDK for MSVC x64
         if: runner.os == 'Windows'
         shell: pwsh
@@ -144,6 +142,11 @@ jobs:
       - run: cargo test --locked --workspace --all-features -- --nocapture
       - name: Verify the headless app and finalize a local recording
         run: cargo test --locked -p app --all-features --test headless -- --nocapture
+      - name: Profile live x264 allocation sites on Linux
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends heaptrack
+          bash scripts/heaptrack_linux.sh
       - name: Exercise capture with a disposable Linux virtual camera
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         env:

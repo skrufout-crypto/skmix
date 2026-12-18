@@ -30,6 +30,14 @@ pub use runtime::RuntimeGuards;
 #[cfg(feature = "ffmpeg")]
 pub mod recorder;
 #[cfg(feature = "ffmpeg")]
+mod rtmp_completion;
+#[cfg(feature = "ffmpeg")]
+pub use rtmp_completion::{wait_for_rtmp_completion, RtmpCompletion};
+#[cfg(feature = "ffmpeg")]
+mod rtmp_trace;
+#[cfg(feature = "ffmpeg")]
+mod rtmp_transport;
+#[cfg(feature = "ffmpeg")]
 mod worker;
 #[cfg(feature = "ffmpeg")]
 pub use recorder::RecorderOutput;

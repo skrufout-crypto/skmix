@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="$(var.ProductId)" Name="SKMIX" Manufacturer="SK" Version="$(var.Version)"
+           Language="1049" Codepage="1251" UpgradeCode="8DB25DE2-2E88-4DEE-9EB5-E051C23A0312">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             Platform="x64" SummaryCodepage="1251" />
+    <MajorUpgrade DowngradeErrorMessage="Установлена более новая версия SKMIX." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="medium" />
+    <Condition Message="Для SKMIX требуется 64-разрядная Windows.">Installed OR VersionNT64</Condition>
+
+    <!-- Read presence markers only. Use the field test for actual device discovery. -->
+    <Property Id="BMD_FOUND">
+      <RegistrySearch Id="BlackmagicDriver" Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Services\BlackmagicIO" Name="ImagePath" Type="raw" Win64="yes" />
+    </Property>
+    <Property Id="AJA_FOUND">
+      <RegistrySearch Id="AjaDriver" Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Services\ntv2" Name="ImagePath" Type="raw" Win64="yes" />
+    </Property>
+    <Property Id="NDI_FOUND">
+      <RegistrySearch Id="NdiRuntime" Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+                      Name="NDI_RUNTIME_DIR_V6" Type="raw" Win64="yes" />
+    </Property>
+    <Property Id="BmdLabel" Value="не обнаружен" />
+    <Property Id="AjaLabel" Value="не обнаружен" />
+    <Property Id="NdiLabel" Value="не обнаружен" />
+    <SetProperty Id="BmdLabel" Value="обнаружен" After="AppSearch" Sequence="ui">BMD_FOUND</SetProperty>
+    <SetProperty Id="AjaLabel" Value="обнаружен" After="AppSearch" Sequence="ui">AJA_FOUND</SetProperty>
+    <SetProperty Id="NdiLabel" Value="обнаружен" After="AppSearch" Sequence="ui">NDI_FOUND</SetProperty>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="SKMIX" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+    <Feature Id="Program" Title="SKMIX" Level="1">
+      <ComponentGroupRef Id="Payload" />
+    </Feature>
+
+    <UI>
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Segoe UI" Size="12" Bold="yes" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Segoe UI" Size="9" Bold="yes" />
+      <TextStyle Id="Normal" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="Title" FaceName="Segoe UI" Size="13" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="Normal" />
+      <Dialog Id="Setup" Width="340" Height="218" Title="Установка SKMIX" NoMinimize="yes">
+        <Control Id="Heading" Type="Text" X="16" Y="14" Width="300" Height="23" Text="{\Title}SKMIX   /   Пульт оператора" />
+        <Control Id="Path" Type="Text" X="16" Y="42" Width="310" Height="24"
+                 Text="Каталог установки [INSTALLFOLDER]" />
+        <Control Id="Drivers" Type="Text" X="16" Y="70" Width="304" Height="56">
+          <Text>Blackmagic Desktop Video — [BmdLabel]&#13;&#10;AJA NTV2 — [AjaLabel]&#13;&#10;NDI Runtime 6 — [NdiLabel]</Text>
+        </Control>
+        <Control Id="Notice" Type="Text" X="16" Y="126" Width="305" Height="45">
+          <Text>Проверены записи реестра. Драйверы и NDI Runtime установите отдельно при необходимости. Для проверки плат используйте полевой тест. Только для внутреннего использования.</Text>
+        </Control>
+        <Control Id="Install" Type="PushButton" X="162" Y="181" Width="80" Height="22"
+                 Default="yes" Text="Установить">
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="248" Y="181" Width="75" Height="22"
+                 Cancel="yes" Text="Отмена">
+          <Publish Event="EndDialog" Value="Exit">1</Publish>
+        </Control>
+      </Dialog>
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="ExitDialog" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999">1</Publish>
+      <InstallUISequence>
+        <Show Dialog="Setup" Before="ProgressDlg">NOT Installed AND UILevel = 5</Show>
+      </InstallUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Product>
+</Wix>

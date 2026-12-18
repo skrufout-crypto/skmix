@@ -30,4 +30,10 @@ pub struct SrtStats {
     pub loss_pct: f64,
     pub mbps: f64,
     pub packets: i64,
+    /// Missing sequence numbers reported by libsrt, including packets recovered later.
+    pub loss_total: i32,
+    /// Received retransmissions, not necessarily distinct recovered packets.
+    pub retransmitted_total: u64,
+    /// Missing datagrams abandoned after their playout deadlines.
+    pub late_drop_total: i32,
 }

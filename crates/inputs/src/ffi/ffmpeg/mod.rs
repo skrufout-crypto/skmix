@@ -5,6 +5,7 @@
 mod audio;
 mod codec;
 mod demux;
+mod loop_boundary;
 #[cfg(feature = "capture")]
 mod mjpeg;
 mod video;
@@ -57,9 +58,9 @@ impl Packet {
         Ok(Self(packet))
     }
 
-    fn stream(&self) -> i32 {
+    fn data(&self) -> &av::AVPacket {
         // SAFETY: Packet is live, filled by read_frame and not being mutated.
-        unsafe { (*self.0).stream_index }
+        unsafe { &*self.0 }
     }
 }
 
@@ -114,6 +115,8 @@ enum Phase {
     Read,
     Video,
     Audio,
+    PrimeVideo,
+    TailVideo,
     DrainVideo,
     DrainAudio,
     DrainResampler,
@@ -123,7 +126,7 @@ enum Phase {
 pub(crate) struct Decoder {
     // Field order releases frames before their contexts and demuxer.
     frame: Frame,
-    staging: Frame,
+    staging: codec::Download,
     packet: Packet,
     resampler: Audio,
     video: Codec,
@@ -133,6 +136,7 @@ pub(crate) struct Decoder {
     origin: Option<i64>,
     sequence: u64,
     reported_hw: Option<bool>,
+    boundary: loop_boundary::LoopBoundary,
 }
 
 impl Decoder {
@@ -176,22 +180,23 @@ impl Decoder {
                 MediaError::SignalLost
             })?;
         let video = if let Some(device) = device {
-            Codec::open(stream, Some(device)).or_else(|_| {
+            Codec::open(stream, Some(device), is_mp4).or_else(|_| {
                 tracing::warn!("hardware H.264 initialization failed, falling back to software");
-                Codec::open(stream, None)
+                Codec::open(stream, None, false)
             })?
         } else {
-            Codec::open(stream, None)?
+            Codec::open(stream, None, false)?
         };
         let audio = demux
             .stream(av::AVMediaType::AVMEDIA_TYPE_AUDIO)
-            .map(|stream| Codec::open(stream, None))
+            .map(|stream| Codec::open(stream, None, false))
             .transpose()?;
         Ok(Self {
             frame: Frame::new()?,
-            staging: Frame::new()?,
+            staging: codec::Download::new()?,
             packet: Packet::new()?,
             resampler: Audio::default(),
+            boundary: loop_boundary::LoopBoundary::new(cfg!(windows) && is_mp4 && video.gpu),
             video,
             audio,
             origin: demux.origin(),
@@ -216,7 +221,9 @@ impl Decoder {
 
     pub(crate) fn rewind(&mut self) -> Result<(), MediaError> {
         self.demux.rewind(self.video.index, self.video.base)?;
-        self.video.flush();
+        if !self.boundary.restart(self.sequence) {
+            self.video.flush();
+        }
         if let Some(audio) = &mut self.audio {
             audio.flush();
         }
@@ -229,16 +236,18 @@ impl Decoder {
 
     fn feed(&mut self) -> Result<(), MediaError> {
         if !self.demux.read(&mut self.packet)? {
-            self.video.send(None)?;
+            self.finish_video()?;
             if let Some(audio) = &mut self.audio {
                 audio.send(None)?;
             }
-            self.phase = Phase::DrainVideo;
-        } else if self.packet.stream() == self.video.index {
+        } else if self.packet.data().stream_index == self.video.index {
+            if !self.boundary.video_packet(self.packet.data())? {
+                return Ok(());
+            }
             self.video.send(Some(&self.packet))?;
             self.phase = Phase::Video;
         } else if let Some(audio) = &mut self.audio {
-            if self.packet.stream() == audio.index {
+            if self.packet.data().stream_index == audio.index {
                 audio.send(Some(&self.packet))?;
                 self.phase = Phase::Audio;
             }
@@ -252,6 +261,7 @@ impl Decoder {
             if !hardware && self.video.gpu {
                 tracing::warn!("GPU format unavailable, using software H.264");
                 self.video.gpu = false;
+                self.boundary.eligible = false;
             }
             let backend = if hardware {
                 if cfg!(windows) {
@@ -308,8 +318,23 @@ impl Decoder {
             }
             match self.phase {
                 Phase::Read => self.feed()?,
+                Phase::PrimeVideo => self.prime_video()?,
+                Phase::TailVideo => {
+                    if self.video.receive(&mut self.frame)? {
+                        if self.boundary.discard_extra(self.sequence) {
+                            self.phase = Phase::DrainAudio;
+                            continue;
+                        }
+                        return self.video_frame(video_pool).map(Some);
+                    }
+                    self.phase = Phase::PrimeVideo;
+                }
                 Phase::Video | Phase::DrainVideo => {
                     if self.video.receive(&mut self.frame)? {
+                        if self.boundary.discard_extra(self.sequence) {
+                            self.phase = Phase::DrainAudio;
+                            continue;
+                        }
                         return self.video_frame(video_pool).map(Some);
                     }
                     self.phase = if self.phase == Phase::Video {

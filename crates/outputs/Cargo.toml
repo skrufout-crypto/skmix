@@ -19,10 +19,10 @@ default = []
 ffmpeg = [
     "dep:ffmpeg-sys-next", "dep:encode", "encode/ffmpeg", "dep:chrono",
     "dep:fs2", "dep:mixer", "dep:libc", "dep:skmix_config", "dep:skmix_core",
-    "dep:tracing", "dep:crossbeam-channel", "dep:parking_lot",
+    "dep:tracing", "dep:crossbeam-channel", "dep:parking_lot", "dep:socket2",
 ]
 ndi = ["dep:mixer", "dep:libloading", "skmix_inputs/ndi", "dep:skmix_config", "dep:skmix_core", "dep:crossbeam-channel"]
-srt = ["ffmpeg", "dep:bindgen", "dep:pkg-config", "dep:socket2", "skmix_inputs/srt"]
+srt = ["ffmpeg", "dep:bindgen", "dep:pkg-config", "skmix_inputs/srt"]
 bench-live = ["ffmpeg", "ndi", "srt", "encode/gpl-codecs", "skmix_inputs/ffmpeg", "skmix_inputs/ndi", "mixer/gpu"]
 decklink = ["dep:skmix_inputs", "skmix_inputs/decklink", "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel"]
 aja-ntv2 = ["dep:skmix_inputs", "skmix_inputs/aja-ntv2", "dep:skmix_core", "dep:skmix_config", "dep:mixer", "dep:tracing", "dep:bytemuck", "dep:parking_lot", "dep:crossbeam-channel"]

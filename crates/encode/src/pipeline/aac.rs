@@ -328,11 +328,11 @@ impl Router {
             });
             if recipients != [0; 4] {
                 let _ = lane.send(
-                    || {
-                        Work::Audio(Unit {
+                    |_| {
+                        Ok(Some(Work::Audio(Unit {
                             packet: packet.clone(),
                             recipients,
-                        })
+                        })))
                     },
                     &lane.lost_a,
                 );

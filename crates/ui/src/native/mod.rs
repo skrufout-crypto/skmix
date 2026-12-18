@@ -1,6 +1,8 @@
 //! Both surfaces are owned by this single winit event loop. Device and
 //! network work is delegated to the controller via nonblocking commands.
 
+#[cfg(windows)]
+mod repaint;
 mod surface;
 pub(crate) use surface::Viewport;
 
@@ -15,7 +17,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
     event::WindowEvent,
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     window::{Window, WindowId},
 };
 
@@ -23,6 +25,12 @@ use crate::{console::Console, Action, Frame, Host, Script};
 use surface::Surface;
 
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+enum Wake {
+    Hdmi,
+    #[cfg(windows)]
+    Repaint,
+}
 
 /// Run on the main OS thread. The caller retains responsibility for
 /// shutting down the controller on either success or failure.
@@ -43,7 +51,10 @@ pub fn run(config: AppConfig, host: impl Host + 'static) -> Result<(), String> {
         hdmi: None,
         hdmi_error: false,
         error: None,
+        #[cfg(not(windows))]
         deadline: now,
+        #[cfg(windows)]
+        repaint: repaint::Clock::start(events.create_proxy())?,
         sample: now,
         sample_count: 0,
     };
@@ -56,21 +67,48 @@ struct MainWindow {
     state: egui_winit::State,
     surface: Option<Surface>,
     resize_at: Option<Instant>,
+    #[cfg(windows)]
+    sizing: bool,
 }
 
 impl MainWindow {
     #[allow(clippy::cast_possible_truncation)]
     fn create(events: &ActiveEventLoop) -> Result<Self, String> {
+        let mut attributes = Window::default_attributes()
+            .with_title("SKMIX · Эфир")
+            .with_theme(Some(winit::window::Theme::Dark))
+            .with_inner_size(PhysicalSize::new(1680, 940))
+            .with_min_inner_size(PhysicalSize::new(960, 540))
+            .with_maximized(true);
+        // Never flash a laboratory window over an on-air primary display.
+        if std::env::var_os("SKMIX_LAB_SECONDARY").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let primary = events
+                .primary_monitor()
+                .ok_or("primary display unavailable")?;
+            let monitor = events
+                .available_monitors()
+                .find(|m| *m != primary)
+                .ok_or("secondary display unavailable")?;
+            let origin = monitor.position();
+            let size = monitor.size();
+            if size.width < 1024 || size.height < 640 {
+                return Err("secondary display too small".into());
+            }
+            attributes = attributes
+                .with_maximized(false)
+                .with_active(false)
+                .with_inner_size(PhysicalSize::new(
+                    1680.min(size.width - 64),
+                    940.min(size.height - 100),
+                ))
+                .with_position(winit::dpi::PhysicalPosition::new(
+                    origin.x + 24,
+                    origin.y + 40,
+                ));
+        }
         let window = Arc::new(
             events
-                .create_window(
-                    Window::default_attributes()
-                        .with_title("SKMIX · Эфир")
-                        .with_theme(Some(winit::window::Theme::Dark))
-                        .with_inner_size(PhysicalSize::new(1680, 940))
-                        .with_min_inner_size(PhysicalSize::new(960, 540))
-                        .with_maximized(true),
-                )
+                .create_window(attributes)
                 .map_err(|e| e.to_string())?,
         );
         let ctx = Context::default();
@@ -89,6 +127,8 @@ impl MainWindow {
             state,
             surface: None,
             resize_at: None,
+            #[cfg(windows)]
+            sizing: false,
         })
     }
 
@@ -96,15 +136,18 @@ impl MainWindow {
         let Some(gpu) = frame.gpu.as_ref() else {
             return Ok(false);
         };
-        // Do not call Surface::configure for every native resize message.
-        // The final physical size wins once the drag has settled.
-        if self
+        // Keep presenting video during border drags. Only delay swapchain
+        // recreation; each resize must not reset a timer that inhibits painting.
+        let dragging = self
             .resize_at
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(45))
-        {
-            return Ok(false);
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(90));
+        // A pause between two very small movements can last seconds.
+        // Wait for the outer event loop before rebuilding the swapchain.
+        #[cfg(windows)]
+        let dragging = self.sizing || dragging;
+        if !dragging {
+            self.resize_at = None;
         }
-        self.resize_at = None;
         if self.surface.as_ref().is_none_or(|s| !s.compatible(gpu)) {
             self.surface = Some(Surface::new(self.window.clone(), gpu)?);
             console.adapter_name = gpu.adapter.get_info().name;
@@ -118,6 +161,7 @@ impl MainWindow {
             console,
             frame,
             gpu,
+            dragging,
         )
     }
 
@@ -143,14 +187,17 @@ impl MainWindow {
 
 struct Application<H> {
     host: H,
-    proxy: EventLoopProxy<()>,
+    proxy: EventLoopProxy<Wake>,
     frame: Frame,
     console: Console,
     main: Option<MainWindow>,
     hdmi: Option<(GpuHdmiOutput, HdmiOutputConfig)>,
     hdmi_error: bool,
     error: Option<String>,
+    #[cfg(not(windows))]
     deadline: Instant,
+    #[cfg(windows)]
+    repaint: repaint::Clock,
     sample: Instant,
     sample_count: u32,
 }
@@ -199,7 +246,7 @@ impl<H: Host> Application<H> {
         let create =
             hdmi_out::create_window(events, cfg, HdmiMode::Borderless).and_then(|window| {
                 GpuHdmiOutput::new(window, gpu, cfg, move || {
-                    let _ = proxy.send_event(());
+                    let _ = proxy.send_event(Wake::Hdmi);
                 })
             });
         if let Ok(output) = create {
@@ -259,7 +306,7 @@ impl<H: Host> Application<H> {
         }
         self.host.poll(&mut self.frame);
         if let Some(config) = self.frame.restored.take() {
-            self.console.config = *config;
+            self.console.restore(*config);
         }
         if let Some(message) = self.frame.notice.take() {
             self.console.notify(message);
@@ -280,6 +327,9 @@ impl<H: Host> Application<H> {
         if let Some(main) = &self.main {
             self.frame.gui_minimized =
                 main.window.is_minimized().unwrap_or(false) || main.window.inner_size().height == 0;
+            if self.frame.gui_minimized {
+                self.frame.cadence.pause();
+            }
             if !self.frame.gui_minimized {
                 main.window.request_redraw();
             }
@@ -301,7 +351,7 @@ impl<H: Host> Application<H> {
     }
 }
 
-impl<H: Host> ApplicationHandler<()> for Application<H> {
+impl<H: Host> ApplicationHandler<Wake> for Application<H> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.main.is_none() {
             self.console.monitors = hdmi_out::monitors(events);
@@ -322,7 +372,15 @@ impl<H: Host> ApplicationHandler<()> for Application<H> {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
+    fn user_event(&mut self, events: &ActiveEventLoop, wake: Wake) {
+        #[cfg(not(windows))]
+        let _ = (events, wake);
+        #[cfg(windows)]
+        if matches!(wake, Wake::Repaint) {
+            self.repaint.received();
+            self.tick(events, Instant::now());
+            return;
+        }
         if self
             .hdmi
             .as_mut()
@@ -354,10 +412,24 @@ impl<H: Host> ApplicationHandler<()> for Application<H> {
         let _ = main.state.on_window_event(&main.window, &event);
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => events.exit(),
-            WindowEvent::Resized(_) => main.resize_at = Some(Instant::now()),
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    main.resize_at = Some(Instant::now());
+                    #[cfg(windows)]
+                    {
+                        main.sizing = true;
+                    }
+                    #[cfg(not(windows))]
+                    main.window.request_redraw();
+                }
+            }
             WindowEvent::RedrawRequested if !self.frame.gui_minimized => {
+                let resizing = main.resize_at.is_some();
                 match main.draw(&mut self.console, &self.frame) {
                     Ok(true) => {
+                        if self.frame.snapshot.clock.ticks > 0 {
+                            self.frame.cadence.presented(Instant::now(), resizing);
+                        }
                         self.sample_count += 1;
                         self.frame.gui_frames += 1;
                         self.dispatch();
@@ -373,6 +445,14 @@ impl<H: Host> ApplicationHandler<()> for Application<H> {
         }
     }
 
+    #[cfg(windows)]
+    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        if let Some(main) = &mut self.main {
+            main.sizing = false;
+        }
+    }
+
+    #[cfg(not(windows))]
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let now = Instant::now();
         if now >= self.deadline {
@@ -382,6 +462,6 @@ impl<H: Host> ApplicationHandler<()> for Application<H> {
             }
             self.tick(events, now);
         }
-        events.set_control_flow(ControlFlow::WaitUntil(self.deadline));
+        events.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(self.deadline));
     }
 }

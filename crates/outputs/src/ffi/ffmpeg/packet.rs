@@ -6,16 +6,43 @@ use std::{
 };
 
 use ffmpeg_sys_next as av;
+use skmix_core::MediaError;
 
 pub(super) const PADDING: usize = av::AV_INPUT_BUFFER_PADDING_SIZE.unsigned_abs() as usize;
 
-// Payload bytes, then maximum number of reusable allocations. Pools grow on
-// demand up to 1216 KiB + 17 padding regions in total. Large or bursty frames
-// use ordinary packets instead of permanently growing this reserve.
-const CLASSES: [(usize, usize); 4] = [
-    (8 * 1024, 8),
-    (32 * 1024, 4),
-    (128 * 1024, 4),
+// Attach the new decoder configuration to the first changed IDR, preserving
+// the interleaver's ordering and the framing selected for that same packet.
+pub(super) fn set_header(out: &mut av::AVPacket, data: &[u8]) -> Result<(), MediaError> {
+    let len = data.len();
+    // SAFETY: The worker owns this initialized packet exclusively. FFmpeg
+    // allocates and owns the side data until the packet is consumed or unref'd.
+    let side = unsafe {
+        av::av_packet_new_side_data(
+            out,
+            av::AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA,
+            len,
+        )
+    };
+    if side.is_null() {
+        return Err(MediaError::PoolExhausted);
+    }
+    // SAFETY: FFmpeg allocated len writable bytes for the packet. The
+    // independent header slice has exactly len readable bytes.
+    unsafe { ptr::copy_nonoverlapping(data.as_ptr(), side, len) };
+    Ok(())
+}
+
+// At 60p a 250 ms interleave window can retain 15 video frames and
+// 12 AAC packets. Keep AAC and tiny static-scene frames out of the
+// middle classes. After a cut, alternating large P and small B frames
+// can occupy eight 128 KiB slots before the audio catches up.
+// The 512 KiB overflow slot remains lazy. Total cap 2112 KiB + padding.
+const PREROLL: [usize; 5] = [24, 12, 8, 8, 0];
+const CLASSES: [(usize, usize); 5] = [
+    (2 * 1024, 32),
+    (8 * 1024, 16),
+    (32 * 1024, 12),
+    (128 * 1024, 8),
     (512 * 1024, 1),
 ];
 
@@ -53,7 +80,7 @@ pub(super) struct PacketPools([*mut av::AVBufferPool; CLASSES.len()]);
 
 impl PacketPools {
     pub(super) fn new() -> Self {
-        Self(CLASSES.map(|(payload, slots)| {
+        let pools = Self(CLASSES.map(|(payload, slots)| {
             let budget = Box::into_raw(Box::new(AtomicUsize::new(slots))).cast();
             // SAFETY: The opaque allocation stays valid even if an AVBufferRef
             // outlives this wrapper. Both callbacks have the native pool ABI.
@@ -69,7 +96,28 @@ impl PacketPools {
                 release_budget(budget);
             }
             pool
-        }))
+        }));
+        pools.preroll();
+        pools
+    }
+
+    fn preroll(&self) {
+        for ((size, limit), count) in CLASSES.into_iter().zip(PREROLL) {
+            let mut held = [ptr::null_mut(); 32];
+            for slot in held.iter_mut().take(count.min(limit)) {
+                *slot = self.take(size);
+                if slot.is_null() {
+                    break;
+                }
+            }
+            // Return the entire batch together. Releasing after each take
+            // would exercise just one slot instead of the interleaver depth.
+            for slot in held.iter_mut().filter(|slot| !slot.is_null()) {
+                // SAFETY: Each successful take owns a distinct AVBufferRef
+                // until this unref, including on partial allocation failure.
+                unsafe { av::av_buffer_unref(slot) };
+            }
+        }
     }
 
     /// Transfer one native buffer reference to the caller's packet. A null
@@ -119,6 +167,46 @@ mod tests {
             // SAFETY: Each successful checkout created one owned reference.
             // A null checkout is also accepted by av_buffer_unref.
             unsafe { av::av_buffer_unref(&raw mut self.0) };
+        }
+    }
+
+    #[test]
+    fn steady_interleaver_depth_reuses_the_same_storage() {
+        let pools = PacketPools::new();
+        for ((size, limit), count) in CLASSES.into_iter().zip(PREROLL) {
+            assert!(count <= limit && count <= 32);
+            let checkout = || {
+                let held: Vec<_> = (0..count).map(|_| Lease(pools.take(size))).collect();
+                let mut pointers: Vec<_> = held.iter().map(|b| b.address(size)).collect();
+                pointers.sort_unstable();
+                pointers.dedup();
+                assert_eq!(pointers.len(), count);
+                pointers
+            };
+            let first = checkout();
+            for _ in 0..10 {
+                assert_eq!(checkout(), first);
+            }
+        }
+    }
+
+    #[test]
+    fn cut_burst_and_aac_fit_without_one_off_allocations() {
+        let pools = PacketPools::new();
+        assert_eq!(
+            CLASSES.iter().map(|(n, count)| n * count).sum::<usize>(),
+            2112 * 1024
+        );
+        for _ in 0..16 {
+            let mut held = Vec::new();
+            for bytes in [512; 12].into_iter().chain([
+                84_238, 65_274, 3_467, 77_188, 2_924, 64_534, 2_720, 64_913, 3_455, 63_775, 2_703,
+                62_544, 3_042, 60_000, 3_184,
+            ]) {
+                let slot = Lease(pools.take(bytes));
+                assert!(!slot.0.is_null());
+                held.push(slot);
+            }
         }
     }
 

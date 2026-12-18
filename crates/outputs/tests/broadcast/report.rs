@@ -12,7 +12,7 @@ pub(super) fn output(b: &Broadcast, id: OutputId) -> Value {
     "skip":s.skipped,"retries":s.reconnects,"queue":s.queued,"kbps":s.bitrate_kbps,"path":s.path.as_ref().and_then(|p|p.file_name()).and_then(|n|n.to_str()),
     "free":s.free_bytes,"duration_ms":s.duration_ms,"rtt":s.rtt_ms,"loss":s.loss_pct,"mbps":s.mbps,"idr":s.first_idr})
 }
-fn encoder(s: EncoderStats) -> Value {
+fn encoder(s: &EncoderStats) -> Value {
     json!({"backend":format!("{:?}",s.backend),"active":s.active,"aac":s.aac,"degraded":s.degraded,"frames":s.frames,"video":s.video_packets,
     "audio":s.audio_packets,"dv":s.dropped_video,"da":s.dropped_audio,"clip":s.clipped_samples,"avg":s.avg_ms,"p99":s.p99_ms,
     "win_avg":s.window_avg_ms,"win_p99":s.window_p99_ms,"kbps":s.bitrate_kbps,"first_ms":s.first_packet_ms,
@@ -21,7 +21,7 @@ fn encoder(s: EncoderStats) -> Value {
 pub(super) fn summary(b: &Broadcast) -> Value {
     let n = b.ndi();
     let enc = b.encoders();
-    json!({"stream":encoder(enc.stream),"archive":encoder(enc.record),"rtmp1":output(b,OutputId::Rtmp1),
+    json!({"stream":encoder(&enc.stream),"archive":encoder(&enc.record),"rtmp1":output(b,OutputId::Rtmp1),
         "rtmp2":output(b,OutputId::Rtmp2),"rec":output(b,OutputId::Recorder),"srt":output(b,OutputId::Srt),
         "ndi":{"video":n.frames,"audio":n.audio_frames,"bytes":n.bytes,"drops":n.dropped,"peers":n.connections,"queue":n.queued}})
 }

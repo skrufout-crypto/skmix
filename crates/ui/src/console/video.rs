@@ -225,15 +225,10 @@ impl Console {
         }
     }
 
-    pub(super) fn outputs(&mut self, ui: &Ui, frame: &Frame, area: Rect) {
-        let r = section(ui, area, "ВЫХОДЫ");
-        left(
-            ui,
-            cell(area.right() - 330., area.top(), 322., 34.),
-            "Стоп эфира — повторным нажатием",
-            13.,
-            DIM,
-        );
+    pub(super) fn outputs(&mut self, ui: &mut Ui, frame: &Frame, area: Rect) {
+        let mut r = section(ui, area, "ВЫХОДЫ");
+        self.rate_controls(ui, frame, area);
+        r.min.y += 39.;
         let now = Instant::now();
         for (n, id) in (0u8..).zip(OutputId::ALL) {
             let (status, _) = &frame.snapshot.outputs[id.index()];

@@ -9,7 +9,7 @@ if [ -n "$blocked" ]; then
     exit 1
 fi
 
-for profile in configs/default_sports_1080p50.toml configs/default_sports_1080p60.toml; do
+for profile in configs/default_sports_1080p50.toml configs/default_sports_1080p60.toml $(git ls-files 'packaging/profiles/*.toml'); do
     # Reject all changes to secret fields other than the two canonical empty keys.
     sample=$(git show ":$profile")
     printf '%s\n' "$sample" | awk '

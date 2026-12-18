@@ -1,0 +1,68 @@
+SKMIX
+INTERNAL USE ONLY — GPL/NONFREE FFMPEG BUILD
+
+This is a distribution warning, not a claim that every build enables nonfree
+components. The approved field profiles reject FFmpeg --enable-nonfree.
+Use these packages inside the owning organization. Do not redistribute
+binaries, installers or test captures to customers without a license review,
+corresponding source and all required notices. Third-party licenses govern
+their respective components. This notice does not modify those licenses.
+
+BUILD INVENTORY
+
+The packager appends the target, actual FFmpeg configuration, versions and
+links to this file. The accompanying licenses/ folder includes the resolved
+Rust dependency inventory (normal and build, excluding tests), license
+expressions, Cargo.lock checksums, available upstream LICENSE and NOTICE
+texts, and the native dependency inventory. Build dependencies are listed
+for audit purposes even when they are not linked to the executable.
+
+MEDIA AND TRANSPORT
+
+* Windows field baseline: Gyan FFmpeg 8.0.1 full shared, GPL-3.0 with
+  --enable-gpl and --enable-version3. Read licenses/ffmpeg-build.txt for
+  the builder's embedded library list and source revision.
+  https://www.gyan.dev/ffmpeg/builds/
+  https://github.com/GyanD/codexffmpeg/releases/tag/8.0.1
+  https://github.com/FFmpeg/FFmpeg/commit/894da5ca7d
+* Linux: the distribution's FFmpeg and supporting libraries. Consult the
+  package versions, corresponding source locations and copyright files
+  in licenses/. System glibc, the loader and hardware drivers stay on the
+  host. FFmpeg licensing depends on the exact build configuration.
+  https://ffmpeg.org/legal.html
+* x264, GPL-2.0-or-later, CPU H.264. https://www.videolan.org/developers/x264.html
+  No separate commercial x264 rights are implied. This package does not
+  include a nonfree FFmpeg build with libfdk_aac. The FFmpeg native AAC
+  implementation is available when supported by the build.
+* Haivision SRT, MPL-2.0. Windows uses the static x64 library from
+  https://github.com/Haivision/srt/releases/tag/v1.5.7
+  https://github.com/Haivision/srt/tree/v1.5.7
+  Its OpenSSL 3.x libraries are Apache-2.0, Copyright The OpenSSL Project
+  Authors and contributors. https://github.com/openssl/openssl
+  https://github.com/openssl/openssl/blob/openssl-3.4.1/LICENSE.txt
+  Linux uses the distribution's SRT and TLS libraries.
+* libajantv2, MIT, Copyright (c) 2023 AJA Video Systems. Linked statically
+  in AJA-enabled field builds. https://github.com/aja-video/libajantv2
+* Microsoft Visual C++ x64 Release CRT files in the Windows build come
+  from Visual Studio Redist. They remain subject to the applicable Microsoft
+  Visual Studio license and redistributable list. The universal CRT and
+  Windows Media Foundation are operating-system components.
+  https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files
+  https://learn.microsoft.com/visualstudio/releases/2026/redistribution
+
+OPTIONAL HOST COMPONENTS
+
+Blackmagic Desktop Video and DeckLink drivers, AJA device drivers and NDI
+Runtime are proprietary and must be obtained separately from the respective
+vendors. They are never installed by these packages. The DeckLink adapter
+uses the host interface. NDI-enabled builds load NDI Runtime on demand.
+
+* Blackmagic Design Desktop Video, vendor license.
+  https://www.blackmagicdesign.com/support/
+* AJA drivers, AJA license. https://www.aja.com/support
+* NDI Runtime, NDI license. https://ndi.video/for-developers/ndi-sdk/
+* NVENC, Intel Quick Sync and AMD AMF require compatible vendor drivers
+  on the target machine. No GPU drivers are included.
+
+The source of the SKMIX application is https://github.com/skrufout-crypto/skmix.
+No additional rights to third-party patents or trademarks are conveyed.
