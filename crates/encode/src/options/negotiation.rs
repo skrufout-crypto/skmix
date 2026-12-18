@@ -15,14 +15,63 @@ pub(crate) const ORDER: &[VideoBackend] = &[
     X264,
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Usage {
+    Shared,
+    TransportStream,
+    Archive,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Candidate {
     pub profile: VideoEncodeProfile,
     pub options: Options,
     pub downgraded: Vec<&'static str>,
+    pub usage: Usage,
 }
 
 impl Candidate {
+    pub fn set_usage(&mut self, usage: Usage, fps: FrameRate) {
+        self.usage = usage;
+        if self.profile.rate_control != RateControl::Cbr {
+            return;
+        }
+        self.options.retain(|(key, _)| {
+            !matches!(
+                *key,
+                "nal-hrd" | "cbr_padding" | "strict" | "enforce_hrd" | "filler_data"
+            )
+        });
+        if usage == Usage::TransportStream {
+            match self.profile.backend {
+                X264 => self.options.push(("nal-hrd", "cbr".into())),
+                Nvenc if !self.downgraded.contains(&"cbr_padding") => {
+                    self.options.push(("cbr_padding", "1".into()));
+                }
+                Qsv => self.options.push(("strict", "strict".into())),
+                Amf => {
+                    self.options.push(("enforce_hrd", "1".into()));
+                    self.options.push(("filler_data", "1".into()));
+                }
+                _ => {}
+            }
+        }
+        self.limit_vbv();
+        self.bound_peak(fps);
+    }
+
+    pub fn limit_vbv(&mut self) {
+        let p = &mut self.profile;
+        if self.usage == Usage::Shared && p.rate_control == RateControl::Cbr {
+            let target = p.bitrate_kbps;
+            p.vbv_buffer_kbps = Some(
+                p.vbv_buffer_kbps
+                    .unwrap_or(target)
+                    .clamp(target, target * 3 / 2),
+            );
+        }
+    }
+
     /// AMF exposes a per-access-unit limit. x264 and QSV expose the initial
     /// CPB credit (first IDR only). Intel's `MaxFrameSizeI` is ignored in CBR
     /// and the `FFmpeg` NVENC wrapper does not consume `rc_init_occupancy`.
@@ -81,7 +130,7 @@ impl Candidate {
                 p.vbv_buffer_kbps.unwrap_or(p.bitrate_kbps * 2).to_string(),
             ));
         }
-        if p.rate_control == RateControl::Cbr {
+        if self.usage == Usage::TransportStream && p.rate_control == RateControl::Cbr {
             options.push(("cbr_filler", "H.264 type 12 if needed".into()));
         }
         EffectiveEncodeProfile {
@@ -160,6 +209,7 @@ fn candidates<T>(
         options: video_options(&profile, false)?,
         profile,
         downgraded: Vec::new(),
+        usage: Usage::Shared,
     };
     candidate.bound_peak(fps);
     let mut result = open(candidate.clone());

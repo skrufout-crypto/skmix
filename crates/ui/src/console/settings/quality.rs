@@ -1,6 +1,6 @@
 use egui::{ComboBox, DragValue, Ui};
 use skmix_config::{
-    AppConfig, FrameRate, LatencyPreset as Delay, RateControl as Rate,
+    AppConfig, DitherMode, FrameRate, LatencyPreset as Delay, RateControl as Rate,
     RecordingContainer as Container, RecordingMode, StreamFpsMode as Fps, VideoBackend as Backend,
     VideoEncodeProfile as Profile, VIDEO_KBPS,
 };
@@ -31,7 +31,7 @@ fn preset(p: &mut Profile, delay: Delay) {
     p.apply_latency_preset(delay);
 }
 
-fn optional(ui: &mut Ui, title: &str, v: &mut Option<u32>, start: u32) {
+fn optional(ui: &mut Ui, title: &'static str, v: &mut Option<u32>, start: u32) {
     field(ui, title, |ui| {
         let mut enabled = v.is_some();
         if ui.checkbox(&mut enabled, "").changed() {
@@ -205,6 +205,22 @@ fn stream_rate(ui: &mut Ui, mode: &mut Fps, fps: FrameRate) {
     }
 }
 
+fn dither(ui: &mut Ui, mode: &mut DitherMode) {
+    field(ui, "Дизеринг GPU", |ui| {
+        select(
+            ui,
+            "dither",
+            mode,
+            &[
+                (DitherMode::Off, "Выкл."),
+                (DitherMode::StaticOrdered, "Статический"),
+            ],
+        );
+        ui.colored_label(DIM, "После перезапуска")
+            .on_hover_text("Матрица Байера 4×4. Для эфира рекомендуется от 10 Мбит/с.");
+    });
+}
+
 pub(super) fn editor(ui: &mut Ui, cfg: &mut AppConfig, devices: &Devices) {
     let enc = &mut cfg.encode;
     stream_rate(ui, &mut enc.stream_fps_mode, cfg.project.fps);
@@ -262,6 +278,7 @@ pub(super) fn editor(ui: &mut Ui, cfg: &mut AppConfig, devices: &Devices) {
     ui.separator();
     ui.columns(2, |columns| {
         group(&mut columns[0], "ЭФИР");
+        dither(&mut columns[0], &mut enc.stream_dither);
         profile(
             &mut columns[0],
             &mut enc.stream,
@@ -271,6 +288,7 @@ pub(super) fn editor(ui: &mut Ui, cfg: &mut AppConfig, devices: &Devices) {
         );
         group(&mut columns[1], "ЗАПИСЬ");
         if let RecordingMode::Independent(p) = &mut enc.recording_mode {
+            dither(&mut columns[1], &mut enc.record_dither);
             profile(&mut columns[1], p, devices, enc.latency_preset, false);
         } else {
             columns[1].colored_label(
@@ -317,6 +335,27 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn shared_recording_hides_its_own_gpu_dither_without_resetting_it() {
+        let mut cfg = AppConfig::default();
+        cfg.encode.stream_dither = DitherMode::StaticOrdered;
+        cfg.encode.record_dither = DitherMode::Off;
+        for expected in [2, 1] {
+            let before = cfg.encode.clone();
+            let output = Context::default().run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    editor(ui, &mut cfg, &Devices::default());
+                });
+            });
+            let controls = output.shapes.iter().filter(
+                |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Дизеринг GPU"),
+            );
+            assert_eq!(controls.count(), expected);
+            assert_eq!(cfg.encode, before);
+            cfg.encode.recording_mode = RecordingMode::SameAsStream;
+        }
     }
 
     #[test]

@@ -172,8 +172,34 @@ pub struct EncodeConfig {
     pub latency_preset: LatencyPreset,
     #[serde(skip_serializing_if = "StreamFpsMode::is_native")]
     pub stream_fps_mode: StreamFpsMode,
+    #[serde(skip_serializing_if = "DitherMode::is_off")]
+    pub stream_dither: DitherMode,
+    /// Only the independent recording lane has its own NV12 conversion.
+    #[serde(skip_serializing_if = "DitherMode::is_ordered")]
+    pub record_dither: DitherMode,
     pub stream: VideoEncodeProfile,
     pub recording_mode: RecordingMode,
+}
+
+/// Quantization of the GPU mixer output. No frame-dependent noise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DitherMode {
+    Off,
+    StaticOrdered,
+}
+
+impl DitherMode {
+    // Omit defaults so old v1 readers with deny_unknown_fields still load
+    // the built-in sessions and files saved without explicit overrides.
+    #[must_use]
+    pub const fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    #[must_use]
+    pub const fn is_ordered(&self) -> bool {
+        matches!(self, Self::StaticOrdered)
+    }
 }
 
 /// Applies only to the shared stream encoder (including `SameAsStream`).
@@ -274,8 +300,20 @@ struct WireEncode {
     latency_preset: LatencyPreset,
     #[serde(default)]
     stream_fps_mode: StreamFpsMode,
+    #[serde(default = "stream_dither")]
+    stream_dither: DitherMode,
+    #[serde(default = "record_dither")]
+    record_dither: DitherMode,
     stream: WireProfile,
     recording_mode: WireRecording,
+}
+
+const fn stream_dither() -> DitherMode {
+    DitherMode::Off
+}
+
+const fn record_dither() -> DitherMode {
+    DitherMode::StaticOrdered
 }
 
 #[derive(Deserialize)]
@@ -359,6 +397,8 @@ impl From<WireEncode> for EncodeConfig {
         Self {
             latency_preset,
             stream_fps_mode: raw.stream_fps_mode,
+            stream_dither: raw.stream_dither,
+            record_dither: raw.record_dither,
             stream: raw.stream.resolve(latency_preset),
             recording_mode: match raw.recording_mode {
                 WireRecording::SameAsStream => RecordingMode::SameAsStream,
@@ -549,6 +589,8 @@ impl AppConfig {
             encode: EncodeConfig {
                 latency_preset: LatencyPreset::MaxQuality,
                 stream_fps_mode: StreamFpsMode::ProjectNative,
+                stream_dither: stream_dither(),
+                record_dither: record_dither(),
                 stream: sports_profile(12_000),
                 recording_mode: RecordingMode::Independent(sports_profile(25_000)),
             },

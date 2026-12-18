@@ -22,11 +22,15 @@ fn cpu() -> EncodeConfig {
 }
 
 fn video() -> VideoFrame {
+    video_luma(16)
+}
+
+fn video_luma(luma: u8) -> VideoFrame {
     let mut lease = FramePool::new("padded video", 1, 2048 * 1620)
         .try_acquire()
         .unwrap();
     let (y, uv) = lease.as_mut_slice().split_at_mut(2048 * 1080);
-    y.fill(16);
+    y.fill(luma);
     uv.fill(128);
     VideoFrame::new(
         lease.into_shared(),
@@ -155,7 +159,7 @@ fn half_rate_streams_preserve_aac_and_the_independent_archive_clock() {
 }
 
 #[test]
-fn shared_recorder_inherits_live_hrd_and_half_rate_when_joining_late() {
+fn shared_recorder_inherits_stable_sps_and_half_rate_when_joining_late() {
     let mut cfg = cpu();
     cfg.stream_fps_mode = StreamFpsMode::HalfRateDecimate;
     let pipe = EncodePipeline::new(&cfg, FrameRate::Fps50, 192).unwrap();
@@ -181,7 +185,11 @@ fn shared_recorder_inherits_live_hrd_and_half_rate_when_joining_late() {
     let first_pts = (frame.pts.0 / 3600 + 1) * 3600;
     assert_eq!(joined.fps, FrameRate::Fps25);
     assert_eq!(joined.video_kbps, 4000);
-    assert_ne!(joined.video_extradata, original.video_extradata);
+    assert_eq!(joined.video_extradata, original.video_extradata);
+    assert_eq!(
+        pipe.stats().stream.reconfig_mode,
+        Some(skmix_core::BitrateReconfigMode::InPlace)
+    );
     for _ in 0..2 {
         frame.pts.0 += 1800;
         pipe.try_video(&frame).unwrap();
@@ -193,6 +201,150 @@ fn shared_recorder_inherits_live_hrd_and_half_rate_when_joining_late() {
     assert_eq!(idr.pts.0, first_pts);
     assert!(recorder.is_empty());
     assert!(std::iter::from_fn(|| stream.try_pop()).any(|p| Arc::ptr_eq(&p, &idr)));
+}
+
+#[test]
+fn x264_cbr_rate_steps_and_hard_cuts_leave_the_idr_grid_and_sps_unchanged() {
+    use skmix_core::BitrateReconfigMode;
+    let mut profile = cpu().stream;
+    profile.set_bitrate_kbps(8000).unwrap();
+    profile.keyint_sec = 2;
+    profile.bframes = 2;
+    profile.lookahead_frames = 4;
+    let fps = FrameRate::Fps50;
+    let mut enc = VideoEncoder::new(&profile, fps).unwrap();
+    let header = enc.extradata().to_vec();
+    let sets = encode::avc_parameter_sets(&header).unwrap();
+    assert_eq!(sets.0[3], 42);
+    let mut frames = [video_luma(16), video_luma(235)];
+    let mut packets = Vec::new();
+    for i in 0..204 {
+        let frame = &mut frames[(i / 7) % 2];
+        frame.pts = Pts90k(i64::try_from(i).unwrap() * fps.pts_increment_90khz());
+        let update = match i {
+            29 => Some(6000),
+            74 => Some(4000),
+            138 => Some(7000),
+            _ => None,
+        };
+        if let Some(rate) = update {
+            enc.request_bitrate(rate).unwrap();
+        }
+        enc.encode(frame, false, |p| packets.push(p)).unwrap();
+        if let Some(rate) = update {
+            assert_eq!(enc.reconfig_mode(), Some(BitrateReconfigMode::InPlace));
+            assert_eq!(enc.bitrate_kbps(), rate);
+            assert!(!enc.reconfig_pending());
+            assert_eq!(enc.extradata(), header);
+        }
+    }
+    enc.flush(|p| packets.push(p)).unwrap();
+    assert_eq!(packets.len(), 204);
+    let mut idrs = Vec::new();
+    for packet in packets {
+        assert!(!packet
+            .data
+            .windows(4)
+            .any(|w| w[..3] == [0, 0, 1] && w[3] & 31 == 12));
+        if packet.is_keyframe {
+            idrs.push(packet.pts.0);
+            assert_eq!(encode::avc_parameter_sets(&packet.data), Some(sets));
+        }
+    }
+    assert_eq!(idrs, [0, 180_000, 360_000]);
+}
+
+#[test]
+fn same_rate_vbv_edits_and_srt_handover_refresh_the_published_profile() {
+    use encode::{BitrateRequest, BufferRequest};
+    use skmix_core::BitrateReconfigMode::{HotSwap, InPlace};
+    let mut cfg = cpu();
+    cfg.stream.set_bitrate_kbps(8000).unwrap();
+    let mut frame = video();
+    for (id, mode) in [(OutputId::Rtmp1, InPlace), (OutputId::Srt, HotSwap)] {
+        let pipe = EncodePipeline::new(&cfg, FrameRate::Fps60, 192).unwrap();
+        pipe.attach(id, PacketQueue::new(8)).unwrap();
+        let mut previous = pipe.stats().stream.effective.unwrap();
+        for (i, vbv) in [(1, 9000), (2, 10_000)] {
+            let edit = BitrateRequest {
+                kbps: 8000,
+                buffer: BufferRequest::Manual(vbv),
+            };
+            pipe.request_rates([Some(edit), None]).unwrap();
+            pipe.request_keyframe_for(id).unwrap();
+            frame.pts = Pts90k(i * 1500);
+            pipe.try_video(&frame).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(3);
+            while pipe.stats().stream.pending {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let stats = pipe.stats().stream;
+            assert_eq!(stats.changes, 0);
+            assert_eq!(stats.reconfig_mode, Some(mode));
+            let updated = stats.effective.unwrap();
+            assert!(!Arc::ptr_eq(&previous, &updated));
+            assert!(updated
+                .options
+                .contains(&("vbv_buffer_kbps", vbv.to_string())));
+            previous = updated;
+        }
+        if id == OutputId::Srt {
+            assert!(previous.options.contains(&("nal-hrd", "cbr".into())));
+            pipe.attach(OutputId::Rtmp1, PacketQueue::new(8)).unwrap();
+            let shared = pipe.stats().stream;
+            assert_eq!(shared.reconfig_mode, Some(HotSwap));
+            assert_eq!(shared.changes, 0);
+            pipe.detach(OutputId::Rtmp1).unwrap();
+            assert_eq!(pipe.stats().stream.effective, shared.effective);
+            assert!(!shared
+                .effective
+                .unwrap()
+                .options
+                .iter()
+                .any(|(key, _)| matches!(*key, "nal-hrd" | "cbr_filler")));
+        }
+        pipe.stop().unwrap();
+    }
+}
+
+#[test]
+fn late_rtmp_drains_strict_ts_b_frames_and_starts_with_clean_parameter_sets() {
+    let mut cfg = cpu();
+    cfg.stream.bframes = 2;
+    cfg.stream.lookahead_frames = 4;
+    let pipe = EncodePipeline::new(&cfg, FrameRate::Fps60, 192).unwrap();
+    let srt = PacketQueue::new(64);
+    let rtmp = PacketQueue::new(64);
+    let first = pipe.attach(OutputId::Srt, srt.clone()).unwrap();
+    let mut frame = video();
+    for i in 0..15 {
+        frame.pts = Pts90k(i * 1500);
+        pipe.try_video(&frame).unwrap();
+    }
+    let joined = pipe.attach(OutputId::Rtmp1, rtmp.clone()).unwrap();
+    assert_ne!(joined.video_extradata, first.video_extradata);
+    let shared = VideoEncoder::new(&cfg.stream, FrameRate::Fps60).unwrap();
+    assert_eq!(joined.video_extradata, shared.extradata());
+    for i in 15..30 {
+        frame.pts = Pts90k(i * 1500);
+        pipe.try_video(&frame).unwrap();
+    }
+    pipe.stop().unwrap();
+    let idr = rtmp.try_pop().unwrap();
+    assert!(idr.is_keyframe);
+    assert_eq!(idr.pts.0, 15 * 1500);
+    assert_eq!(
+        encode::avc_parameter_sets(&idr.data),
+        encode::avc_parameter_sets(shared.extradata())
+    );
+    let packets: Vec<_> = std::iter::from_fn(|| srt.try_pop()).collect();
+    assert_eq!(packets.len(), 30);
+    assert!(Arc::ptr_eq(&idr, &packets[15]));
+    assert!(packets.windows(2).all(|w| w[1].dts.0 - w[0].dts.0 == 1500));
+    let mut pts: Vec<_> = packets.iter().map(|p| p.pts.0).collect();
+    pts.sort_unstable();
+    assert_eq!(pts, (0..30).map(|i| i * 1500).collect::<Vec<_>>());
 }
 
 #[test]

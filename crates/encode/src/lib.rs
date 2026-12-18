@@ -4,6 +4,9 @@
 use skmix_core::{BoundedPacketQueue, EncodedPacket, FrameRate};
 use std::sync::Arc;
 
+mod annex_b;
+pub use annex_b::avc_parameter_sets;
+
 #[cfg(feature = "ffmpeg")]
 mod ffi;
 #[cfg(feature = "ffmpeg")]

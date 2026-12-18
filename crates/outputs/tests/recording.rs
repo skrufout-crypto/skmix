@@ -146,7 +146,29 @@ fn seconds(packet: &Value) -> f64 {
     packet["pts_time"].as_str().unwrap().parse().unwrap()
 }
 
+// These tiny fixtures always use 32-bit box lengths. Inspect only top-level
+// boxes so incidental text in the encoded payload cannot count as a fragment.
+fn check_fragments(file: &Path) {
+    let data = fs::read(file).unwrap();
+    let mut boxes = data.as_slice();
+    let mut fragments = 0;
+    while !boxes.is_empty() {
+        let len = u32::from_be_bytes(boxes[..4].try_into().unwrap());
+        assert!(len >= 8);
+        match &boxes[4..8] {
+            b"moof" => fragments += 1,
+            b"mfra" => panic!("unexpected recording-wide fragment index"),
+            _ => {}
+        }
+        boxes = &boxes[usize::try_from(len).unwrap()..];
+    }
+    assert!(fragments >= 3);
+}
+
 fn inspect(file: &Path, crash: bool) {
+    if file.extension().is_some_and(|ext| ext == "mp4") && !crash {
+        check_fragments(file);
+    }
     let output = Command::new("ffprobe")
         .args([
             "-v",

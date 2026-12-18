@@ -1,44 +1,29 @@
 use super::{
-    rate::{signature, Rate, Timeline},
-    remote::{Opening, Prepared, Remote, Replacements},
+    rate::{Rate, Timeline},
     video::RawVideo,
 };
-use crate::options::Candidate;
+use crate::options::{Candidate, Usage};
 use skmix_config::{RateControl, VideoBackend, VideoEncodeProfile};
 use skmix_core::{
     BitrateReconfigMode, EffectiveEncodeProfile, EncodedPacket, FrameRate, MediaError, VideoFrame,
 };
+use std::{sync::Arc, time::Instant};
 
-enum Active {
-    Local(Box<RawVideo>),
-    Worker(Remote),
-}
-impl Active {
-    fn submit(
-        &mut self,
-        src: Option<&VideoFrame>,
-        key: bool,
-        batch: &mut Vec<EncodedPacket>,
-    ) -> Result<(), MediaError> {
-        match self {
-            Self::Worker(remote) => remote.submit(src, key, batch),
-            Self::Local(raw) => match src {
-                Some(frame) => raw.encode(frame, key, |p| batch.push(p)),
-                None => raw.flush(|p| batch.push(p)),
-            },
-        }
-    }
+enum Change {
+    Native(Candidate),
+    Replace(Candidate),
 }
 
 /// H.264 encoder with continuous stream identity across live rate changes.
 pub struct VideoEncoder {
-    active: Active,
+    active: Option<RawVideo>,
     synced: Candidate,
-    effective: EffectiveEncodeProfile,
+    effective: Arc<EffectiveEncodeProfile>,
     header: Vec<u8>,
     fps: FrameRate,
-    trial: Option<VideoEncodeProfile>,
-    opening: Option<Opening>,
+    next: Option<Change>,
+    splice: bool,
+    gop_position: u32,
     mode: Option<BitrateReconfigMode>,
     failures: u64,
     batch: Vec<EncodedPacket>,
@@ -46,9 +31,6 @@ pub struct VideoEncoder {
     timeline: Timeline,
     previous: Option<i64>,
     flushed: bool,
-    // Rust drops fields in declaration order. Disconnect both active and
-    // pending channels before waiting for native codec destruction.
-    replacements: Replacements,
 }
 
 impl VideoEncoder {
@@ -56,17 +38,26 @@ impl VideoEncoder {
     /// # Errors
     /// Reports invalid settings, unavailable hardware or initialization errors.
     pub fn new(p: &VideoEncodeProfile, fps: FrameRate) -> Result<Self, MediaError> {
-        let raw = RawVideo::new(p, fps)?;
-        let effective = raw.candidate.effective();
+        Self::with_usage(p, fps, Usage::Shared)
+    }
+
+    pub(crate) fn with_usage(
+        p: &VideoEncodeProfile,
+        fps: FrameRate,
+        usage: Usage,
+    ) -> Result<Self, MediaError> {
+        let raw = RawVideo::new(p, fps, usage)?;
+        let effective = Arc::new(raw.candidate.effective());
         tracing::info!(?effective, "H.264 profile opened");
         Ok(Self {
             synced: raw.candidate.clone(),
             effective,
             header: raw.extradata().to_vec(),
-            active: Active::Local(Box::new(raw)),
+            active: Some(raw),
             fps,
-            trial: None,
-            opening: None,
+            next: None,
+            splice: false,
+            gop_position: 0,
             mode: None,
             failures: 0,
             batch: Vec::with_capacity(2),
@@ -74,7 +65,6 @@ impl VideoEncoder {
             timeline: Timeline::default(),
             previous: None,
             flushed: false,
-            replacements: Replacements::default(),
         })
     }
 
@@ -82,7 +72,7 @@ impl VideoEncoder {
     /// This is a no-op on a running, replaced or already drained encoder.
     pub(crate) fn preroll(&mut self) -> Result<(), MediaError> {
         if self.previous.is_none() && !self.flushed && !self.reconfig_pending() {
-            if let Active::Local(raw) = &mut self.active {
+            if let Some(raw) = &mut self.active {
                 raw.preroll()?;
             }
         }
@@ -101,6 +91,9 @@ impl VideoEncoder {
     pub fn effective(&self) -> &EffectiveEncodeProfile {
         &self.effective
     }
+    pub(crate) fn published_profile(&self) -> &Arc<EffectiveEncodeProfile> {
+        &self.effective
+    }
     #[must_use]
     pub fn backend(&self) -> VideoBackend {
         self.synced.profile.backend
@@ -115,18 +108,30 @@ impl VideoEncoder {
     }
     #[must_use]
     pub fn reconfig_pending(&self) -> bool {
-        self.trial.is_some() || self.opening.is_some()
+        self.next.is_some()
     }
     #[must_use]
     pub fn reconfig_failures(&self) -> u64 {
         self.failures
     }
 
-    /// Apply a bitrate request immediately before the next submission. A
-    /// candidate is published only on successful adoption by the active lane.
+    pub(crate) fn replacing(&self, key: bool) -> bool {
+        matches!(self.next, Some(Change::Replace(_)))
+            && (self.gop_position == 0 || key || self.splice)
+    }
+
+    pub(crate) fn dedicated_ts(&self) -> bool {
+        self.synced.usage == Usage::TransportStream
+    }
+
+    /// Stage a bitrate request. Updates that reset the GOP wait for the next
+    /// keyframe boundary. Native x264 updates run on the next submission.
     /// # Errors
     /// Rejects an invalid rate, a busy or closed lane and constant quality modes.
     pub fn request_bitrate(&mut self, kbps: u32) -> Result<(), MediaError> {
+        if self.reconfig_pending() {
+            return Err(MediaError::QueueFull);
+        }
         self.request_rate(crate::BitrateRequest {
             kbps,
             buffer: crate::BufferRequest::Keep,
@@ -137,9 +142,6 @@ impl VideoEncoder {
         let kbps = edit.kbps;
         if self.flushed {
             return Err(MediaError::Disconnected);
-        }
-        if self.reconfig_pending() {
-            return Err(MediaError::QueueFull);
         }
         let mut next = self.synced.clone();
         let p = &mut next.profile;
@@ -157,151 +159,143 @@ impl VideoEncoder {
             }
         }
         p.set_bitrate_kbps(kbps)?;
-        if *p == self.synced.profile {
+        next.limit_vbv();
+        // The panel may send several steps within a single GOP. Keep the
+        // newest one, including when a watchdog recovery is already due.
+        if matches!(self.next, Some(Change::Replace(_))) {
+            self.next = Some(Change::Replace(next));
             return Ok(());
         }
-        if let Active::Local(raw) = &mut self.active {
-            // libx264 freezes VBV when NAL HRD is signalled in SPS.
-            // Replace it at an IDR just like QSV, whose MFX session can
-            // become unusable after a rejected in-place buffer reset.
-            if p.backend == VideoBackend::Nvenc
-                || (p.backend == VideoBackend::X264 && p.rate_control == RateControl::Vbr)
+        if next.profile == self.synced.profile {
+            self.next = None;
+            return Ok(());
+        }
+        // HRD can signal the old VBV in SPS. A strict TS sequence therefore
+        // changes at an IDR. Without HRD FFmpeg reads all three VBV fields
+        // before encoding the next frame, without resetting the GOP.
+        self.next = Some(match next.profile.backend {
+            VideoBackend::Nvenc | VideoBackend::X264
+                if next.usage != Usage::TransportStream
+                    || next.profile.rate_control == RateControl::Vbr =>
             {
-                raw.reconfigure(p)?;
-                self.trial = Some(next.profile);
-                return Ok(());
+                Change::Native(next)
             }
-        }
-        next.bound_peak(self.fps);
-        self.opening = Some(self.replacements.start(next, self.fps)?);
-        Ok(())
-    }
-
-    fn rejected(&mut self, error: &MediaError) {
-        self.failures += 1;
-        tracing::warn!(%error,"replacement encoder rejected, retaining current lane");
-        if self.trial.take().is_some() {
-            if let Active::Local(raw) = &mut self.active {
-                let _ = raw.reconfigure(&self.synced.profile);
-            }
-            self.rate.reset(None);
-        }
-    }
-    fn rollback(&mut self, src: &VideoFrame, err: MediaError) -> Result<(), MediaError> {
-        let Active::Local(raw) = &mut self.active else {
-            return Err(err);
-        };
-        // Only a negative send_frame (no packet received) permits a retry.
-        // Never repeat a frame on receive errors or partial delivery.
-        if !raw.rejected_input() || !self.batch.is_empty() {
-            return Err(err);
-        }
-        let Some(trial) = self.trial.take() else {
-            return Err(err);
-        };
-        tracing::warn!(%err,"native bitrate rejected, resubmitting original frame at previous rate");
-        self.rate.reset(None);
-        raw.reconfigure(&self.synced.profile)?;
-        if let Err(retry) = raw.encode(src, true, |p| self.batch.push(p)) {
-            if !raw.rejected_input() || !self.batch.is_empty() {
-                return Err(retry);
-            }
-            // Some drivers invalidate the context on a failed native
-            // reconfiguration. Recreate the last known working configuration
-            // only in this exceptional path, leaving all muxers attached.
-            let mut restored = RawVideo::open(self.synced.clone(), self.fps)?;
-            if signature(restored.extradata()) != signature(&self.header) {
-                return Err(retry);
-            }
-            restored.encode(src, true, |p| self.batch.push(p))?;
-            self.timeline.splice(src.pts.0);
-            self.header = restored.extradata().to_vec();
-            **raw = restored;
-        }
-        let mut next = self.synced.clone();
-        next.profile = trial;
-        match self.replacements.start(next, self.fps) {
-            Ok(worker) => self.opening = Some(worker),
-            Err(error) => self.rejected(&error),
-        }
-        Ok(())
-    }
-
-    fn replacement(&mut self, src: &VideoFrame) -> Option<(Prepared, Vec<EncodedPacket>)> {
-        let result = self.opening.as_ref()?.poll()?;
-        self.opening = None;
-        let result = result.and_then(|mut prepared| {
-            // An encoder that silently changed profile, constraints or level
-            // cannot be spliced into an established FLV / MP4 track.
-            if signature(&prepared.header).is_none()
-                || signature(&prepared.header) != signature(&self.header)
-            {
-                return Err(MediaError::UnsupportedFormat);
-            }
-            let mut first = Vec::with_capacity(2);
-            prepared.remote.submit(Some(src), true, &mut first)?;
-            if first
-                .first()
-                .is_some_and(|p| !p.is_keyframe || p.pts != src.pts)
-            {
-                return Err(MediaError::UnsupportedFormat);
-            }
-            Ok((prepared, first))
+            _ => Change::Replace(next),
         });
-        match result {
-            Ok(ready) => Some(ready),
-            Err(error) => {
-                self.rejected(&error);
-                None
-            }
-        }
-    }
-    fn publish(&mut self, mode: BitrateReconfigMode) {
-        self.mode = Some(mode);
-        self.effective = self.synced.effective();
-        tracing::info!(?mode,profile=?self.effective,"H.264 rate change applied");
+        Ok(())
     }
 
     fn emit(&mut self, emit: &mut impl FnMut(EncodedPacket)) -> Result<(), MediaError> {
-        let profile = self.trial.as_ref().unwrap_or(&self.synced.profile);
         for mut packet in self.batch.drain(..) {
             self.timeline.emit(&mut packet, &self.header)?;
-            self.rate.observe(&packet);
-            self.rate.pad(&mut packet, profile);
+            if self.synced.usage == Usage::TransportStream {
+                self.rate.pad(&mut packet, &self.synced.profile);
+            }
             emit(packet);
         }
         Ok(())
     }
 
-    fn verify(&mut self) {
-        if self.opening.is_some() {
-            return;
-        }
-        let Some(p) = self.trial.as_ref() else {
-            return;
-        };
-        let verdict = if p.rate_control == RateControl::Cbr {
-            self.rate.verified(p)
-        } else {
-            Some(true)
-        };
-        match verdict {
-            Some(true) => {
-                self.synced.profile = p.clone();
-                self.trial = None;
-                self.rate.end_test();
-                self.publish(BitrateReconfigMode::InPlace);
+    fn drain(&mut self, emit: &mut impl FnMut(EncodedPacket)) -> Result<(), MediaError> {
+        self.active
+            .as_mut()
+            .ok_or(MediaError::Disconnected)?
+            .flush(|p| self.batch.push(p))?;
+        self.emit(emit)
+    }
+
+    fn publish(&mut self, mode: BitrateReconfigMode, started: Instant) {
+        self.mode = Some(mode);
+        self.effective = Arc::new(self.synced.effective());
+        tracing::info!(?mode, elapsed_us = started.elapsed().as_micros(),profile=?self.effective,"H.264 rate change applied");
+    }
+
+    // Drain all delayed B pictures to EOF before even opening a new
+    // context. A driver may have only one free hardware session.
+    fn replace(
+        &mut self,
+        mut next: Candidate,
+        emit: &mut impl FnMut(EncodedPacket),
+    ) -> Result<bool, MediaError> {
+        let started = Instant::now();
+        next.bound_peak(self.fps);
+        self.drain(emit)?;
+        self.active = None;
+        let (raw, accepted) = match RawVideo::open(next, self.fps) {
+            Ok(raw) => (raw, true),
+            Err(error) => {
+                self.failures += 1;
+                tracing::warn!(%error, "replacement rejected, reopening previous encoder");
+                (RawVideo::open(self.synced.clone(), self.fps)?, false)
             }
-            Some(false) => {
-                let mut next = self.synced.clone();
-                next.profile = p.clone();
-                match self.replacements.start(next, self.fps) {
-                    Ok(opening) => self.opening = Some(opening),
-                    Err(error) => self.rejected(&error),
-                }
-            }
-            None => {}
+        };
+        let old = crate::avc_parameter_sets(&self.header);
+        let new = crate::avc_parameter_sets(raw.extradata());
+        tracing::info!(
+            sps_changed = old.map(|pair| pair.0) != new.map(|pair| pair.0),
+            extradata_changed = old != new,
+            "H.264 replacement parameter sets"
+        );
+        self.header = raw.extradata().to_vec();
+        self.synced = raw.candidate.clone();
+        self.active = Some(raw);
+        self.rate.reset();
+        self.splice = true;
+        self.publish(BitrateReconfigMode::HotSwap, started);
+        Ok(accepted)
+    }
+
+    /// The first SRT subscriber can own a strict TS encoder. Promote it once
+    /// on a late RTMP/recorder join, before exposing a shared sequence header.
+    pub(crate) fn share(
+        &mut self,
+        mut emit: impl FnMut(EncodedPacket),
+    ) -> Result<bool, MediaError> {
+        if !self.dedicated_ts() {
+            return Ok(true);
         }
+        let mut next = match self.next.take() {
+            Some(Change::Native(c) | Change::Replace(c)) => c,
+            None => self.synced.clone(),
+        };
+        next.set_usage(Usage::Shared, self.fps);
+        self.replace(next, &mut emit)
+    }
+
+    fn submit(
+        &mut self,
+        src: &VideoFrame,
+        key: bool,
+        edit: Option<Candidate>,
+    ) -> Result<(), MediaError> {
+        let raw = self.active.as_mut().ok_or(MediaError::Disconnected)?;
+        let Some(next) = edit else {
+            return raw.encode(src, key, |p| self.batch.push(p));
+        };
+        // AVCodecContext writes and the matching send_frame happen only on
+        // this owner thread. A negative send without output permits one
+        // resubmission of the original frame, never a retry after receive.
+        let started = Instant::now();
+        raw.reconfigure(&next.profile)?;
+        if let Err(error) = raw.encode(src, key, |p| self.batch.push(p)) {
+            if !raw.rejected_input() || !self.batch.is_empty() {
+                return Err(error);
+            }
+            tracing::warn!(%error, "native bitrate rejected, resubmitting at previous rate");
+            raw.reconfigure(&self.synced.profile)?;
+            raw.encode(src, key, |p| self.batch.push(p))?;
+            self.next = Some(Change::Replace(next));
+            return Ok(());
+        }
+        if next.profile.backend == VideoBackend::Nvenc
+            && next.profile.rate_control == RateControl::Cbr
+        {
+            raw.arm_watchdog(src.pts.0, next.profile.bitrate_kbps);
+        }
+        self.synced = next;
+        self.rate.reset();
+        self.publish(BitrateReconfigMode::InPlace, started);
+        Ok(())
     }
 
     /// # Errors
@@ -321,36 +315,37 @@ impl VideoEncoder {
                 "invalid encoder video timestamp".into(),
             ));
         }
-        if let Some((prepared, first)) = self.replacement(src) {
-            // The replacement accepted the boundary frame. Drain only the
-            // previous context (never any muxer, queue or transport).
-            self.active.submit(None, false, &mut self.batch)?;
-            self.emit(&mut emit)?;
-            self.active = Active::Worker(prepared.remote);
-            self.header = prepared.header;
-            self.synced = prepared.candidate;
-            self.trial = None;
-            self.rate.reset(None);
-            self.timeline.splice(src.pts.0);
-            self.batch = first;
-            self.publish(BitrateReconfigMode::HotSwap);
+        // The NVENC wrapper forces IDR when updating VBV. Defer that edit
+        // and any full reopen to a natural GOP boundary. Count submissions,
+        // not delayed packets, and restart on explicit reconnect requests.
+        let boundary = self.gop_position == 0 || force_idr || self.splice;
+        let in_place =
+            self.backend() == VideoBackend::X264 && matches!(self.next, Some(Change::Native(_)));
+        let change = if boundary || in_place {
+            self.next.take()
         } else {
-            let switch = self.opening.is_none()
-                && self.trial.is_some()
-                && self.rate.start_if_needed(src.pts.0);
-            if let Err(error) = self
-                .active
-                .submit(Some(src), force_idr || switch, &mut self.batch)
-            {
-                if !switch {
-                    return Err(error);
-                }
-                self.rollback(src, error)?;
+            None
+        };
+        let native = match change {
+            Some(Change::Replace(next)) => {
+                self.replace(next, &mut emit)?;
+                None
             }
+            Some(Change::Native(next)) => Some(next),
+            None => None,
+        };
+        if std::mem::take(&mut self.splice) {
+            self.timeline.splice(src.pts.0);
         }
+        self.submit(src, force_idr, native)?;
+        let gop = self.fps.fps_num() * self.synced.profile.keyint_sec;
+        self.gop_position = (if boundary { 1 } else { self.gop_position + 1 }) % gop;
         self.previous = Some(src.pts.0);
         self.emit(&mut emit)?;
-        self.verify();
+        if self.next.is_none() && self.active.as_mut().is_some_and(RawVideo::take_stalled) {
+            tracing::warn!("NVENC watchdog requested one bitrate recovery");
+            self.next = Some(Change::Replace(self.synced.clone()));
+        }
         Ok(())
     }
 
@@ -361,9 +356,8 @@ impl VideoEncoder {
             return Ok(());
         }
         self.flushed = true;
-        self.opening = None;
-        self.active.submit(None, false, &mut self.batch)?;
-        self.emit(&mut emit)
+        self.next = None;
+        self.drain(&mut emit)
     }
 }
 
@@ -372,7 +366,7 @@ mod tests {
     use super::*;
     use skmix_config::AppConfig;
     use skmix_core::{ColorMatrix, ColorRange, FramePool, PixelFormat, Pts90k, VideoFormat};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     #[test]
     fn rejected_native_submission_retries_exact_frame_and_swaps_without_a_gap() {
@@ -381,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn x264_cbr_replaces_hrd_at_an_idr_and_preserves_half_rate_cfr() {
+    fn x264_strict_ts_replaces_hrd_at_an_idr_and_preserves_half_rate_cfr() {
         for fps in [FrameRate::Fps25, FrameRate::Fps30] {
             check_bitrate_transition(fps, false);
         }
@@ -401,7 +395,13 @@ mod tests {
         p.bframes = 0;
         p.lookahead_frames = 0;
         p.set_bitrate_kbps(8000).unwrap();
-        let mut encoder = VideoEncoder::new(&p, fps).unwrap();
+        let usage = if reject_native {
+            Usage::Shared
+        } else {
+            Usage::TransportStream
+        };
+        let mut encoder = VideoEncoder::with_usage(&p, fps, usage).unwrap();
+        let initial = encoder.extradata().to_vec();
         let mut lease = FramePool::new("mock rejection", 1, 1920 * 1620)
             .try_acquire()
             .unwrap();
@@ -434,9 +434,7 @@ mod tests {
             .unwrap();
         let mut submitted = 1;
         if reject_native {
-            let Active::Local(raw) = &mut encoder.active else {
-                panic!("expected initial local codec")
-            };
+            let raw = encoder.active.as_mut().unwrap();
             raw.fail_next_submission = true;
             frame.pts = Pts90k(duration);
             encoder.encode(&frame, false, |p| packets.push(p)).unwrap();
@@ -444,10 +442,9 @@ mod tests {
         }
         assert_eq!(encoder.bitrate_kbps(), 8000);
         assert!(encoder.reconfig_pending());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let gop_frames = (fps.fps_num() * p.keyint_sec) as usize;
         while encoder.reconfig_pending() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
+            assert!(submitted <= gop_frames);
             frame.pts.0 += duration;
             encoder.encode(&frame, false, |p| packets.push(p)).unwrap();
             submitted += 1;
@@ -459,6 +456,7 @@ mod tests {
             assert_eq!(encoder.synced.profile.vbv_buffer_kbps, Some(5200));
         }
         assert_eq!(encoder.reconfig_mode(), Some(BitrateReconfigMode::HotSwap));
+        assert_eq!(submitted, gop_frames + 1);
         assert_eq!(packets.len(), submitted);
         for (i, p) in packets.iter().enumerate() {
             assert_eq!(p.sequence, i as u64);
@@ -467,6 +465,11 @@ mod tests {
             assert_eq!(p.duration_90k, duration);
         }
         let first = packets.last().unwrap();
-        assert!(first.is_keyframe && signature(&first.data).is_some());
+        assert!(first.is_keyframe);
+        assert_eq!(
+            crate::avc_parameter_sets(&first.data).unwrap(),
+            crate::avc_parameter_sets(encoder.extradata()).unwrap()
+        );
+        assert_eq!(initial == encoder.extradata(), reject_native);
     }
 }

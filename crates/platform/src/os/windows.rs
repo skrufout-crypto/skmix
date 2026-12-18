@@ -7,13 +7,24 @@ use windows_sys::{
             Power::{
                 SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
             },
-            Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW},
+            Threading::{
+                AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+                AvSetMmThreadPriority, GetThreadPriority, SetThreadPriority, AVRT_PRIORITY_HIGH,
+                THREAD_PRIORITY_HIGHEST,
+            },
         },
     },
 };
 
-/// A Windows multimedia task belongs to the calling thread only.
-pub struct ProAudio(HANDLE);
+// The raw handle also keeps the fallback guard on its originating thread.
+enum Priority {
+    Mmcss(HANDLE),
+    Highest(i32),
+    Unchanged,
+}
+
+/// Restores this thread's scheduling policy on every exit path.
+pub struct ProAudio(Priority);
 impl ProAudio {
     #[must_use]
     pub fn enter() -> Self {
@@ -21,24 +32,65 @@ impl ProAudio {
         // SAFETY: the UTF-16 literal is terminated, index is writable and zero-initialized.
         let token = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &raw mut index) };
         if token.is_null() {
-            tracing::warn!("MMCSS Pro Audio unavailable");
-        } else {
-            tracing::info!(index, "MMCSS Pro Audio registered");
+            tracing::warn!(error = %std::io::Error::last_os_error(), "MMCSS Pro Audio unavailable");
+            return Self(Priority::Unchanged);
         }
-        Self(token)
+        let guard = Self(Priority::Mmcss(token));
+        tracing::info!(index, "MMCSS Pro Audio registered");
+        guard
     }
+
+    /// Request the higher scheduling priority only for the Program clock.
+    #[must_use]
+    pub fn master_clock() -> Self {
+        let guard = Self::enter();
+        if let Priority::Mmcss(token) = guard.0 {
+            // SAFETY: this thread owns the live registration until guard is dropped.
+            if unsafe { AvSetMmThreadPriority(token, AVRT_PRIORITY_HIGH) } != 0 {
+                tracing::info!("MasterClock priority: MMCSS Pro Audio / AVRT_PRIORITY_HIGH");
+                return guard;
+            }
+            tracing::warn!(error = %std::io::Error::last_os_error(), "MasterClock MMCSS priority failed");
+        }
+        // Revert a partial registration before reading the normal thread priority.
+        drop(guard);
+        Self::highest()
+    }
+
+    fn highest() -> Self {
+        // SAFETY: the pseudo-handle is used only on the current thread. Never
+        // change its priority if the previous value could not be saved.
+        let previous = unsafe { GetThreadPriority(GetCurrentThread()) };
+        if previous == i32::MAX
+            // SAFETY: same current-thread pseudo-handle. The guard saves the restore value.
+            || unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } == 0
+        {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "MasterClock priority unchanged");
+            return Self(Priority::Unchanged);
+        }
+        let guard = Self(Priority::Highest(previous));
+        tracing::info!(previous, "MasterClock priority: THREAD_PRIORITY_HIGHEST");
+        guard
+    }
+
     #[must_use]
     pub fn active(&self) -> bool {
-        !self.0.is_null()
+        !matches!(self.0, Priority::Unchanged)
     }
 }
 impl Drop for ProAudio {
     fn drop(&mut self) {
-        if self.active() {
-            // SAFETY: the non-Send token is reverted once on its registering thread.
-            unsafe {
-                AvRevertMmThreadCharacteristics(self.0);
-            }
+        let restored = match self.0 {
+            // SAFETY: the non-Send guard owns the registration on this thread.
+            Priority::Mmcss(token) => unsafe { AvRevertMmThreadCharacteristics(token) },
+            // SAFETY: this is the same thread that saved the previous priority.
+            Priority::Highest(previous) => unsafe {
+                SetThreadPriority(GetCurrentThread(), previous)
+            },
+            Priority::Unchanged => return,
+        };
+        if restored == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "Thread priority restore failed");
         }
     }
 }
@@ -87,11 +139,6 @@ use windows_sys::Win32::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
             TH32CS_SNAPPROCESS,
-        },
-        Performance::{
-            PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
-            PdhGetFormattedCounterArrayW, PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W,
-            PDH_FMT_DOUBLE,
         },
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
         Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD},
@@ -151,52 +198,17 @@ fn reference_clock() -> Option<u32> {
     (result == 0 && size == 4 && mhz > 0).then_some(mhz)
 }
 
+mod gpu;
+
 pub struct Resources {
-    query: isize,
-    counter: isize,
-    data: Vec<u64>,
+    gpu: gpu::GpuCounters,
     mhz: Option<u32>,
-    prefix: String,
-    label: String,
 }
 impl Default for Resources {
     fn default() -> Self {
-        let mut s = Self {
-            query: 0,
-            counter: 0,
-            data: Vec::new(),
-            label: String::with_capacity(128),
+        Self {
+            gpu: gpu::GpuCounters::default(),
             mhz: reference_clock(),
-            prefix: format!("pid_{}_", std::process::id()),
-        };
-        // SAFETY: the query handle is retained until Drop. PDH copies the static counter path.
-        unsafe {
-            let mut query = 0;
-            if PdhOpenQueryW(null(), 0, &raw mut query) == 0 {
-                s.query = query;
-                let mut counter = 0;
-                if PdhAddEnglishCounterW(
-                    query,
-                    w!("\\GPU Engine(*)\\Utilization Percentage"),
-                    0,
-                    &raw mut counter,
-                ) == 0
-                {
-                    s.counter = counter;
-                    PdhCollectQueryData(query);
-                }
-            }
-        }
-        s
-    }
-}
-impl Drop for Resources {
-    fn drop(&mut self) {
-        if self.query != 0 {
-            // SAFETY: successful PdhOpenQueryW transferred ownership, including the counter.
-            unsafe {
-                PdhCloseQuery(self.query);
-            }
         }
     }
 }
@@ -204,9 +216,19 @@ impl Drop for Resources {
 fn micros(t: FILETIME) -> u64 {
     ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) / 10
 }
+#[cfg(feature = "mem-diag")]
+pub mod memory;
+
 impl Resources {
     #[must_use]
     pub fn sample(&mut self) -> Sample {
+        let mut s = self.process_sample();
+        self.gpu.sample(&mut s);
+        s
+    }
+
+    #[must_use]
+    pub fn process_sample(&self) -> Sample {
         let mut s = Sample {
             threads: threads(),
             reference_mhz: self.mhz,
@@ -239,93 +261,7 @@ impl Resources {
                 s.cpu_us = micros(kernel) + micros(user);
             }
         }
-        self.gpu(&mut s);
         s
-    }
-
-    fn gpu(&mut self, s: &mut Sample) {
-        if self.counter == 0 {
-            return;
-        }
-        let mut bytes = 0;
-        let mut count = 0;
-        // SAFETY: null output and a zero size request only the required allocation length.
-        unsafe {
-            if PdhCollectQueryData(self.query) != 0 {
-                return;
-            }
-            PdhGetFormattedCounterArrayW(
-                self.counter,
-                PDH_FMT_DOUBLE,
-                &raw mut bytes,
-                &raw mut count,
-                null_mut(),
-            );
-        }
-        if bytes == 0 || bytes > 32 * 1024 * 1024 {
-            return;
-        }
-        self.data.resize((bytes as usize).div_ceil(8), 0);
-        let base = self.data.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-        // SAFETY: Vec<u64> provides eight-byte alignment and at least bytes writable bytes.
-        let status = unsafe {
-            PdhGetFormattedCounterArrayW(
-                self.counter,
-                PDH_FMT_DOUBLE,
-                &raw mut bytes,
-                &raw mut count,
-                base,
-            )
-        };
-        if status != 0
-            || count as usize > self.data.len() * 8 / size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()
-        {
-            return;
-        }
-        // SAFETY: PDH succeeded, the count is checked above and the buffer is kept live.
-        let entries = unsafe { std::slice::from_raw_parts(base, count as usize) };
-        let end = base as usize + self.data.len() * 8;
-        let mut external = 0.0f64;
-        for entry in entries {
-            let at = entry.szName as usize;
-            if entry.FmtValue.CStatus > 1 || at < base as usize || at >= end || at % 2 != 0 {
-                continue;
-            }
-            let chars = ((end - at) / 2).min(512);
-            // SAFETY: The PDH name is aligned, in the same live buffer and bounded by its end.
-            let name = unsafe { std::slice::from_raw_parts(entry.szName, chars) };
-            let Some(len) = name.iter().position(|v| *v == 0) else {
-                continue;
-            };
-            self.label.clear();
-            self.label.extend(
-                char::decode_utf16(name[..len].iter().copied())
-                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
-            );
-            let name = &self.label;
-            let Some((_, kind)) = name.rsplit_once("_engtype_") else {
-                continue;
-            };
-            // SAFETY: PDH_FMT_DOUBLE selects this union member on successful samples.
-            let value = unsafe { entry.FmtValue.Anonymous.doubleValue };
-            if !value.is_finite() || value < 0.0 {
-                continue;
-            }
-            if name.starts_with(&self.prefix) {
-                let index = match kind.split('#').next() {
-                    Some("3D") => 0,
-                    Some("VideoEncode") => 1,
-                    Some("VideoDecode") => 2,
-                    _ => continue,
-                };
-                s.gpu[index] = Some(value.max(s.gpu[index].unwrap_or_default()));
-            } else {
-                external = external.max(value);
-            }
-        }
-        if !entries.is_empty() {
-            s.other_gpu = Some(external);
-        }
     }
 }
 
@@ -363,6 +299,35 @@ pub(crate) fn install_filter() {
 
 #[cfg(test)]
 mod tests {
+    use super::{GetCurrentThread, GetThreadPriority, ProAudio, THREAD_PRIORITY_HIGHEST};
+
+    fn priority() -> i32 {
+        // SAFETY: query this test worker's own priority without retaining its handle.
+        unsafe { GetThreadPriority(GetCurrentThread()) }
+    }
+
+    #[test]
+    fn master_clock_releases_priority_on_its_worker() {
+        std::thread::spawn(|| {
+            let before = priority();
+            assert_ne!(before, i32::MAX);
+            {
+                let guard = ProAudio::master_clock();
+                assert!(guard.active());
+            }
+            assert_eq!(priority(), before);
+            // Exercise the non-MMCSS path even on a fully configured workstation.
+            {
+                let guard = ProAudio::highest();
+                assert!(guard.active());
+                assert_eq!(priority(), THREAD_PRIORITY_HIGHEST);
+            }
+            assert_eq!(priority(), before);
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     #[ignore = "requires an interactive Windows host with MMCSS"]
     fn registers_threads_and_restores_execution_state() {

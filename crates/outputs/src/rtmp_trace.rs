@@ -1,7 +1,7 @@
 //! Opt-in, bounded, asynchronous diagnostics. Payloads, endpoints and native
 //! log strings never cross the channel. The sampler sees a blocked writer too.
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     fs::{self, File},
     io::{self, BufWriter, Write},
     path::PathBuf,
@@ -311,12 +311,31 @@ fn snapshot(queue: &PacketQueue, event: Event) -> Row {
     }
 }
 
-#[derive(Default)]
+// A distinct-key map of native write times grows throughout a long trace.
+// Keep exact counts through 8 ms, then use millisecond bins through 16 s
+// and one overflow bin. The maximum remains exact for the whole session.
+const FINE_US: u64 = 8_000;
+const MAX_MS: u64 = 16_000;
+const OVERFLOW: u64 = FINE_US + MAX_MS - FINE_US / 1000 + 1;
+
 struct Rates {
-    writes: BTreeMap<u64, u64>,
+    writes: Box<[u64]>,
     total: u64,
+    max_us: u64,
     window: Window,
     peak: u64,
+}
+
+impl Default for Rates {
+    fn default() -> Self {
+        Self {
+            writes: vec![0; usize::try_from(OVERFLOW + 1).unwrap()].into_boxed_slice(),
+            total: 0,
+            max_us: 0,
+            window: Window::default(),
+            peak: 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -346,8 +365,10 @@ impl Window {
 impl Rates {
     fn update(&mut self, now: u64, e: &Event) -> u64 {
         if let Some(us) = e.latency {
-            *self.writes.entry(us).or_default() += 1;
+            let bin = us.min(FINE_US) + us.saturating_sub(FINE_US).div_ceil(1000);
+            self.writes[usize::try_from(bin.min(OVERFLOW)).unwrap()] += 1;
             self.total += 1;
+            self.max_us = self.max_us.max(us);
         }
         let kbps = self
             .window
@@ -357,12 +378,20 @@ impl Rates {
     }
 
     fn percentile(&self, p: u64) -> u64 {
+        if p == 100 {
+            return self.max_us;
+        }
         let rank = (self.total * p).div_ceil(100);
         let mut count = 0;
-        for (&us, &n) in &self.writes {
+        for (bin, &n) in (0u64..).zip(&self.writes) {
             count += n;
             if count >= rank {
-                return us;
+                let upper = bin.min(FINE_US) + bin.saturating_sub(FINE_US) * 1000;
+                return if bin == OVERFLOW {
+                    self.max_us
+                } else {
+                    upper.min(self.max_us)
+                };
             }
         }
         0
@@ -528,6 +557,36 @@ mod tests {
         assert_eq!(rates.peak, 8000);
         assert_eq!(rates.update(101_000, &Event::default()), 7920);
         assert_eq!(rates.update(200_000, &Event::default()), 0);
+    }
+
+    #[test]
+    fn trace_histogram_is_bounded_even_for_distinct_write_latencies() {
+        let mut rates = Rates::default();
+        let bins = rates.writes.len();
+        for us in 1..=100_000 {
+            rates.update(
+                us,
+                &Event {
+                    latency: Some(us),
+                    ..Event::default()
+                },
+            );
+        }
+        assert_eq!(rates.percentile(8), FINE_US);
+        assert_eq!(rates.percentile(99), 99_000);
+        for _ in 0..2000 {
+            rates.update(
+                200_000,
+                &Event {
+                    latency: Some(19_000_123),
+                    ..Event::default()
+                },
+            );
+        }
+        assert_eq!(rates.percentile(99), 19_000_123);
+        assert_eq!(rates.percentile(100), 19_000_123);
+        assert_eq!(rates.writes.len(), bins);
+        assert_eq!(rates.writes.iter().sum::<u64>(), 102_000);
     }
 
     #[test]

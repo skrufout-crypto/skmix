@@ -68,6 +68,14 @@ impl MixerSink for Sink {
         }
         true
     }
+    #[cfg(all(feature = "gpu", feature = "ffmpeg"))]
+    fn nv12_lanes(&self) -> [bool; 2] {
+        if self.cpu {
+            [true; 2]
+        } else {
+            self.output.nv12_lanes()
+        }
+    }
     #[cfg(feature = "ffmpeg")]
     fn wants_uyvy(&self) -> Option<bool> {
         self.output.wants_uyvy()
@@ -95,7 +103,7 @@ impl Program {
         #[cfg(feature = "ffmpeg")] output: outputs::live::ProgramSink,
     ) -> Result<Self, MediaError> {
         let engine = MixerEngine::new(&config.project, choice, pools.program.clone(), false)?
-            .with_stream_fps_mode(config.encode.stream_fps_mode)?;
+            .with_encode(&config.encode)?;
         #[cfg(feature = "gpu")]
         let cpu = engine.initial_views().is_none();
         #[cfg(feature = "gui")]
@@ -120,7 +128,7 @@ impl Program {
         let worker = thread::Builder::new()
             .name("skmix-program".into())
             .spawn(move || {
-                let _priority = skmix_platform::ProAudio::enter();
+                let _priority = skmix_platform::ProAudio::master_clock();
                 session.warm_up(&mut sink)?;
                 ready.send(()).map_err(|_| MediaError::Disconnected)?;
                 if start.recv().is_err() {
@@ -131,7 +139,12 @@ impl Program {
                 // the session. Otherwise the final second can already show a partly
                 // destroyed GPU, an artificially low RSS and missing device handles.
                 if result.is_ok() && limit.is_some() {
-                    let until = std::time::Instant::now() + std::time::Duration::from_millis(150);
+                    let hold = if cfg!(all(windows, feature = "mem-diag")) {
+                        2200
+                    } else {
+                        150
+                    };
+                    let until = std::time::Instant::now() + std::time::Duration::from_millis(hold);
                     while running.load(Ordering::Acquire) && std::time::Instant::now() < until {
                         thread::sleep(std::time::Duration::from_millis(1));
                     }

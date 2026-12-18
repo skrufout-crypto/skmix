@@ -7,34 +7,62 @@ use skmix_core::{InputStatus, MediaError, OutputStatus, TelemetrySnapshot};
 use std::{
     fs::File,
     io::Write,
-    path::Path,
     time::{Duration, Instant},
 };
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 struct Writer {
+    #[cfg(all(windows, feature = "mem-diag", feature = "gui"))]
+    views: crate::memory::DeviceSlot,
     queue: Option<Sender<Value>>,
     sampled: Receiver<()>,
     job: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     dropped: u64,
 }
 impl Writer {
-    fn new(path: &Path) -> std::io::Result<Self> {
+    fn new(path: &std::path::Path, options: &crate::Launch) -> std::io::Result<Self> {
+        #[cfg(not(all(windows, feature = "mem-diag")))]
+        let _ = options;
         let mut file = File::create_new(path)?;
         let csv = path.extension().is_some_and(|ext| ext == "csv");
         let (tx, rx) = bounded::<Value>(24);
         let (ack, sampled) = bounded(1);
+        #[cfg(all(windows, feature = "mem-diag", feature = "gui"))]
+        let views = crate::memory::DeviceSlot::default();
+        #[cfg(all(windows, feature = "mem-diag"))]
+        let files = (csv && options.qualify_local)
+            .then(|| {
+                crate::memory::Files::open(
+                    path,
+                    options.seconds.unwrap_or_default(),
+                    #[cfg(feature = "gui")]
+                    views.clone(),
+                )
+            })
+            .transpose()?;
         let job = std::thread::Builder::new()
             .name("skmix-telemetry".into())
             .spawn(move || {
                 let mut stats = csv.then(crate::resources::Csv::default);
+                #[cfg(all(windows, feature = "mem-diag"))]
+                let mut memory = files.map(crate::memory::Recorder::new);
                 while let Ok(row) = rx.recv() {
                     if row.is_null() {
+                        #[cfg(all(windows, feature = "mem-diag"))]
+                        if let (Some(rec), Some(csv)) = (&mut memory, &stats) {
+                            rec.before_stop(csv)?;
+                        }
                         let _ = ack.try_send(());
                         continue;
                     }
                     if let Some(csv) = &mut stats {
+                        #[cfg(all(windows, feature = "mem-diag"))]
+                        let stamp = crate::memory::timestamp();
                         csv.write(&mut file, &row)?;
+                        #[cfg(all(windows, feature = "mem-diag"))]
+                        if let Some(rec) = &mut memory {
+                            rec.observe(csv, &row, stamp, rx.len())?;
+                        }
                     } else {
                         writeln!(file, "{row}")?;
                     }
@@ -42,6 +70,8 @@ impl Writer {
                 file.flush()
             })?;
         Ok(Self {
+            #[cfg(all(windows, feature = "mem-diag", feature = "gui"))]
+            views,
             queue: Some(tx),
             sampled,
             job: Some(job),
@@ -69,13 +99,33 @@ pub(crate) struct Monitor {
     audio_peak: u64,
 }
 impl Monitor {
-    pub fn open(path: Option<&Path>) -> Result<Self, MediaError> {
+    pub fn open(options: &crate::Launch) -> Result<Self, MediaError> {
         Ok(Self {
-            log: path.map(Writer::new).transpose()?,
+            log: options
+                .metrics
+                .as_deref()
+                .map(|p| Writer::new(p, options))
+                .transpose()?,
             epoch: Instant::now(),
             last: 0,
             audio_peak: 0,
         })
+    }
+    #[cfg(all(windows, feature = "mem-diag", feature = "gui"))]
+    pub fn attach(&self, views: &crate::program::Views) {
+        if let (Some(log), Some(view)) = (&self.log, views.lock().as_ref()) {
+            let _ = log.views.set(Box::new(view.allocator_probe()));
+        }
+    }
+    #[cfg(all(windows, feature = "mem-diag"))]
+    pub fn command(&mut self, ticks: u64, command: &skmix_core::ControlCommand) {
+        use skmix_core::ControlCommand;
+        let (tag, value) = match command {
+            ControlCommand::Cut(id) => ("cut", u32::from(id.get()) + 1),
+            ControlCommand::SetStreamBitrateKbps(kbps) => ("rate", *kbps),
+            _ => return,
+        };
+        self.emit(json!({"kind":"command","at_ms":self.epoch.elapsed().as_millis(),"unix_us":crate::memory::timestamp(),"event":tag,"ticks":ticks,"value":value}));
     }
     fn emit(&mut self, mut entry: Value) {
         if let Some(log) = &mut self.log {
@@ -99,7 +149,12 @@ impl Monitor {
             .as_ref()
             .is_some_and(|q| q.try_send(Value::Null).is_ok())
         {
-            let _ = writer.sampled.recv_timeout(Duration::from_millis(80));
+            let timeout = if cfg!(all(windows, feature = "mem-diag")) {
+                2000
+            } else {
+                80
+            };
+            let _ = writer.sampled.recv_timeout(Duration::from_millis(timeout));
         }
     }
     pub fn start(&mut self, cfg: &AppConfig, gui: bool) {

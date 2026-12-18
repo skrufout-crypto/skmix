@@ -33,8 +33,18 @@ mod shared_test;
 #[path = "live_bus.rs"]
 mod bus;
 
-const PACKET_SLOTS: usize = 180;
 const STOP_BUDGET: Duration = Duration::from_millis(485);
+
+// 60p + 48 kHz AAC use at most 107 packets per second on average.
+// Only the recorder needs headroom for multi-second disk stalls. All
+// consumers still read immediately and have the same shutdown budget.
+const fn packet_slots(id: OutputId) -> usize {
+    match id {
+        OutputId::Recorder => 1024,
+        OutputId::Rtmp1 | OutputId::Rtmp2 => 512,
+        _ => 180,
+    }
+}
 
 fn stop_step(
     component: &'static str,
@@ -89,6 +99,10 @@ impl MixerSink for ProgramSink {
         self.encoder.needs_video()
     }
 
+    fn nv12_lanes(&self) -> [bool; 2] {
+        self.encoder.video_lanes()
+    }
+
     fn wants_uyvy(&self) -> Option<bool> {
         #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
         return Some(self.raw.active());
@@ -97,9 +111,9 @@ impl MixerSink for ProgramSink {
     }
 
     fn video(&mut self, frame: ProgramFrame) {
-        let _ = self
-            .encoder
-            .try_video_pair(&frame.nv12, frame.stream_nv12.as_ref());
+        let _ =
+            self.encoder
+                .try_video_lanes(&frame.nv12, frame.stream_nv12.as_ref(), frame.nv12_lanes);
         #[cfg(any(feature = "ndi", feature = "decklink", feature = "aja-ntv2"))]
         self.raw.video(frame.uyvy);
     }
@@ -294,12 +308,7 @@ impl Broadcast {
         if worker.is_some() {
             return Ok(());
         }
-        // Headroom, not a preroll. Four seconds of 60p + 48 kHz AAC take
-        // 428 packets. Never add that delay to SRT's low-latency path.
-        let queue = BoundedPacketQueue::new(match id {
-            OutputId::Recorder | OutputId::Rtmp1 | OutputId::Rtmp2 => 512,
-            _ => PACKET_SLOTS,
-        });
+        let queue = BoundedPacketQueue::new(packet_slots(id));
         let codec = self
             .encoders
             .attach_bus(id, queue.clone(), self.cfg.audio_bus(id))?;
@@ -673,4 +682,31 @@ fn metrics(s: &EncoderStats) -> EncodeMetrics {
         dropped_video: s.dropped_video,
         clipped_samples: s.clipped_samples,
     }
+}
+
+#[test]
+fn recorder_holds_nine_seconds_at_60p_without_expanding_network_queues() {
+    use std::sync::Arc;
+    let recorder = BoundedPacketQueue::new(packet_slots(OutputId::Recorder));
+    let network = BoundedPacketQueue::new(packet_slots(OutputId::Rtmp1));
+    assert_eq!(recorder.capacity(), 1024);
+    assert_eq!(network.capacity(), 512);
+    assert_eq!(packet_slots(OutputId::Rtmp2), 512);
+    assert_eq!(packet_slots(OutputId::Srt), 180);
+
+    // Pause just the file consumer, then drain its entire backlog in order.
+    let burst = 9 * (60 + 47);
+    for sequence in 0..burst {
+        let packet = Arc::new(sequence);
+        recorder.try_push(packet.clone()).unwrap();
+        network.try_push(packet.clone()).unwrap();
+        assert!(Arc::ptr_eq(&network.try_pop().unwrap(), &packet));
+    }
+    assert_eq!(recorder.len(), burst);
+    for sequence in 0..burst {
+        let packet = recorder.try_pop().unwrap();
+        assert_eq!(Arc::try_unwrap(packet), Ok(sequence));
+    }
+    assert!(recorder.is_empty());
+    assert_eq!(recorder.dropped_count() + network.dropped_count(), 0);
 }

@@ -72,12 +72,15 @@ fn nvenc_quality_speed_and_compatibility_retry() {
 }
 
 #[test]
-fn nvenc_cbr_requests_padding_only_for_native_cbr() {
+fn nvenc_cbr_requests_padding_only_for_strict_ts() {
     let mut profile = AppConfig::default().encode.stream;
     profile.backend = VideoBackend::Nvenc;
     profile.preset = "p4".into();
     profile.rate_control = RateControl::Cbr;
-    assert_eq!(options(&profile, false)["cbr_padding"], "1");
+    let mut ts = negotiate(&profile, FrameRate::Fps50, Ok).unwrap();
+    ts.set_usage(Usage::TransportStream, FrameRate::Fps50);
+    assert!(ts.options.contains(&("cbr_padding", "1".into())));
+    assert!(!options(&profile, false).contains_key("cbr_padding"));
     assert!(!options(&profile, true).contains_key("cbr_padding"));
     for mode in [RateControl::Cqp, RateControl::Vbr] {
         profile.rate_control = mode;
@@ -144,7 +147,26 @@ fn x264_detail_profile_and_constant_quality() {
 }
 
 #[test]
-fn sports_cbr_sets_hrd_parameters_and_survives_auto_fallback() {
+fn shared_vbv_is_bounded_even_for_legacy_manual_limits() {
+    let mut profile = AppConfig::default().encode.stream;
+    profile.backend = VideoBackend::X264;
+    profile.preset = "veryfast".into();
+    profile.manual_vbv = true;
+    for (vbv, capped) in [(500, 8000), (8500, 8500), (16_000, 12_000)] {
+        profile.vbv_buffer_kbps = Some(vbv);
+        profile.set_bitrate_kbps(8000).unwrap();
+        let mut candidate = negotiate(&profile, FrameRate::Fps60, Ok).unwrap();
+        candidate.set_usage(Usage::Shared, FrameRate::Fps60);
+        assert_eq!(candidate.profile.vbv_buffer_kbps, Some(capped));
+        assert_eq!(candidate.profile.max_bitrate_kbps, Some(8000));
+        let mut archive = negotiate(&profile, FrameRate::Fps60, Ok).unwrap();
+        archive.set_usage(Usage::Archive, FrameRate::Fps60);
+        assert_eq!(archive.profile.vbv_buffer_kbps, Some(vbv));
+    }
+}
+
+#[test]
+fn sports_cbr_disables_scenecut_and_hrd_through_auto_fallback() {
     let mut cfg = AppConfig::default().encode;
     cfg.apply_sports_detail();
     let effective = |backend| {
@@ -159,6 +181,11 @@ fn sports_cbr_sets_hrd_parameters_and_survives_auto_fallback() {
     };
     let nv = effective(VideoBackend::Nvenc);
     let cpu = effective(VideoBackend::X264);
+    assert!(!cpu
+        .options
+        .iter()
+        .any(|(key, _)| matches!(*key, "cbr_filler" | "nal-hrd")));
+    assert!(nv.options.contains(&("no-scenecut", "1".into())));
     for (profile, expected) in [
         (
             nv,
@@ -178,7 +205,10 @@ fn sports_cbr_sets_hrd_parameters_and_survives_auto_fallback() {
             cpu,
             [
                 ("preset", "medium"),
-                ("nal-hrd", "cbr"),
+                (
+                    "x264-params",
+                    "force-cfr=1:scenecut=0:open-gop=0:annexb=1:ipratio=1.1",
+                ),
                 ("aq-mode", "3"),
                 ("aq-strength", "0.9"),
                 ("psy-rd", "1.0:0.15"),

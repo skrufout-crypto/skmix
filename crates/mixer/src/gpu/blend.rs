@@ -1,54 +1,116 @@
-//! Optional stream-only pass. Inputs, Program and its raw outputs stay on
-//! the master grid. Two fixed RGBA16F surfaces cover all outstanding pairs
-//! because each submission copies its packed output before the next dispatch.
+//! Optional stream-only pass. Both quantizers sample RGBA16F directly.
+//! Only the blend path needs history and a second RGBA16F surface.
 
 use skmix_config::StreamFpsMode;
-use skmix_core::FramePool;
 use wgpu::{
     BindGroup, BindingResource::TextureView, Buffer, BufferUsages as Usage, ComputePass,
     ComputePipeline, Device,
 };
 
 use super::{
-    processing::{bindings, dispatch, pipeline, surface, Pipelines, Surface},
+    processing::{bindings, dispatch, pipeline, surface, Surface},
     transfer::buffer,
 };
 use crate::{RenderJob, HEIGHT, NV12_BYTES, SLATE, WIDTH};
 
-pub(super) struct Blend {
+struct Blend {
     remember: ComputePipeline,
     average: ComputePipeline,
     sources: [(BindGroup, BindGroup); SLATE + 1],
     pack: BindGroup,
-    packed: Buffer,
-    pool: FramePool,
     first: Option<RenderJob>,
 }
 
-pub(super) struct BlendFrame<'a> {
+enum Source {
+    Direct([BindGroup; SLATE + 1]),
+    Blend(Box<Blend>),
+}
+
+pub(super) struct StreamPack {
+    source: Source,
+    packed: Buffer,
+    mode: StreamFpsMode,
+}
+
+pub(super) struct StreamFrame<'a> {
     pub(super) job: RenderJob,
     pub(super) packed: &'a Buffer,
-    pub(super) pool: &'a FramePool,
+}
+
+impl StreamPack {
+    pub(super) fn new(
+        device: &Device,
+        kernel: &ComputePipeline,
+        sources: &[Surface; SLATE + 1],
+        mode: StreamFpsMode,
+    ) -> Self {
+        let packed = buffer(
+            device,
+            "stream NV12",
+            NV12_BYTES as u64,
+            Usage::STORAGE | Usage::COPY_SRC,
+        );
+        let source = if mode == StreamFpsMode::HalfRateBlend {
+            Source::Blend(Box::new(Blend::new(device, kernel, sources, &packed)))
+        } else {
+            Source::Direct(std::array::from_fn(|i| {
+                bindings(
+                    device,
+                    kernel,
+                    [TextureView(&sources[i].view), packed.as_entire_binding()],
+                )
+            }))
+        };
+        Self {
+            source,
+            packed,
+            mode,
+        }
+    }
+
+    pub(super) fn record(
+        &mut self,
+        pass: &mut ComputePass<'_>,
+        kernel: &ComputePipeline,
+        job: RenderJob,
+        lanes: [bool; 2],
+    ) -> Option<StreamFrame<'_>> {
+        let [stream, record] = lanes;
+        if !stream {
+            return None;
+        }
+        let (job, group) = match &mut self.source {
+            Source::Direct(groups) => {
+                // A lone stream already owns the primary NV12 conversion.
+                if !record
+                    || (self.mode == StreamFpsMode::HalfRateDecimate && job.sequence % 2 != 0)
+                {
+                    return None;
+                }
+                (job, &groups[job.source()])
+            }
+            Source::Blend(blend) => (blend.record(pass, job)?, &blend.pack),
+        };
+        dispatch(pass, kernel, group, WIDTH / 4, HEIGHT / 2);
+        Some(StreamFrame {
+            job,
+            packed: &self.packed,
+        })
+    }
 }
 
 impl Blend {
-    pub(super) fn new(
+    fn new(
         device: &Device,
-        pipelines: &Pipelines,
+        kernel: &ComputePipeline,
         sources: &[Surface; SLATE + 1],
-        capacity: usize,
+        packed: &Buffer,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("blend.wgsl"));
         let remember = pipeline(device, &shader, "remember");
         let average = pipeline(device, &shader, "average");
         let history = surface(device, WIDTH, HEIGHT);
         let result = surface(device, WIDTH, HEIGHT);
-        let packed = buffer(
-            device,
-            "half-rate NV12",
-            NV12_BYTES as u64,
-            Usage::STORAGE | Usage::COPY_SRC,
-        );
         let sources = std::array::from_fn(|i| {
             let current = &sources[i].view;
             (
@@ -70,7 +132,7 @@ impl Blend {
         });
         let pack = bindings(
             device,
-            &pipelines.pack[0],
+            kernel,
             [TextureView(&result), packed.as_entire_binding()],
         );
         Self {
@@ -78,18 +140,11 @@ impl Blend {
             average,
             sources,
             pack,
-            packed,
-            pool: FramePool::new("stream-blend-nv12", capacity, NV12_BYTES),
             first: None,
         }
     }
 
-    pub(super) fn record(
-        &mut self,
-        pass: &mut ComputePass<'_>,
-        pipelines: &Pipelines,
-        job: RenderJob,
-    ) -> Option<BlendFrame<'_>> {
+    fn record(&mut self, pass: &mut ComputePass<'_>, job: RenderJob) -> Option<RenderJob> {
         let (save, mix) = &self.sources[job.source()];
         if job.sequence % 2 == 0 {
             self.first = Some(job);
@@ -98,12 +153,7 @@ impl Blend {
         }
         let job = stream_job(self.first.take()?, job)?;
         dispatch(pass, &self.average, mix, WIDTH, HEIGHT);
-        dispatch(pass, &pipelines.pack[0], &self.pack, WIDTH / 4, HEIGHT / 2);
-        Some(BlendFrame {
-            job,
-            packed: &self.packed,
-            pool: &self.pool,
-        })
+        Some(job)
     }
 }
 

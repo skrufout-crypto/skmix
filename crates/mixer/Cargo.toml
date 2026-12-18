@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [features]
+mem-diag = []
 default = ["gpu"]
 gpu = ["dep:wgpu", "dep:pollster"]
 cpal = ["audio/cpal"]

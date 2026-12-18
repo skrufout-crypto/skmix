@@ -142,6 +142,11 @@ jobs:
       - run: cargo test --locked --workspace --all-features -- --nocapture
       - name: Verify the headless app and finalize a local recording
         run: cargo test --locked -p app --all-features --test headless -- --nocapture
+      - name: Profile live x264 allocation sites on Linux
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 install -y --no-install-recommends heaptrack
+          bash scripts/heaptrack_linux.sh
       - name: Exercise capture with a disposable Linux virtual camera
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         env:

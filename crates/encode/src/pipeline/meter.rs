@@ -5,6 +5,7 @@ use skmix_config::VideoBackend;
 use skmix_core::{EncodedPacket, FrameRate, Pts90k};
 use std::{
     collections::VecDeque,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -78,7 +79,7 @@ impl Meter {
         Self {
             stats: EncoderStats {
                 backend: Some(backend),
-                effective: Some(std::sync::Arc::new(video.effective().clone())),
+                effective: Some(Arc::clone(video.published_profile())),
                 target_kbps: video.bitrate_kbps(),
                 active: true,
                 aac: audio.name,
@@ -109,7 +110,13 @@ impl Meter {
         let s = &mut self.stats;
         s.pending = video.reconfig_pending();
         s.reconfig_failures = self.rejected + video.reconfig_failures();
-        if s.target_kbps != video.bitrate_kbps() || s.reconfig_mode != video.reconfig_mode() {
+        // Every accepted reconfiguration publishes a new immutable profile.
+        // A VBV-only edit or TS-to-shared handover may keep both rate and mode.
+        let profile = video.published_profile();
+        if s.effective
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, profile))
+        {
             if s.target_kbps != video.bitrate_kbps() {
                 s.changes += 1;
             }
@@ -117,8 +124,8 @@ impl Meter {
             s.reconfig_mode = video.reconfig_mode();
             s.backend = Some(video.backend());
             s.degraded = video.degraded();
-            s.effective = Some(std::sync::Arc::new(video.effective().clone()));
-            tracing::info!(target=s.target_kbps, mode=?s.reconfig_mode, "video bitrate updated");
+            s.effective = Some(Arc::clone(profile));
+            tracing::info!(target=s.target_kbps, mode=?s.reconfig_mode, "video profile updated");
         }
     }
 

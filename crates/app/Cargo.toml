@@ -14,6 +14,7 @@ path = "src/main.rs"
 workspace = true
 
 [features]
+mem-diag = ["dep:stats_alloc", "mixer/mem-diag", "skmix_platform/mem-diag"]
 default = []
 gpu = ["mixer/gpu"]
 gui = ["gpu", "dep:ui", "ui/gui", "hdmi", "mixer/cpal", "dep:cpal", "ffmpeg"]
@@ -28,6 +29,7 @@ ffmpeg = ["dep:sha2", "inputs/ffmpeg", "encode/ffmpeg", "outputs/ffmpeg"]
 gpl-codecs = ["ffmpeg", "encode/gpl-codecs"]
 
 [dependencies]
+stats_alloc = { workspace = true, optional = true }
 skmix_platform.workspace = true
 skmix_core.workspace = true
 mixer = { path = "../mixer", default-features = false }

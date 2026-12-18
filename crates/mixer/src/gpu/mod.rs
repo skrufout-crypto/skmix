@@ -9,11 +9,12 @@ mod transfer;
 
 use std::sync::Arc;
 
+use skmix_config::{DitherMode, StreamFpsMode};
 use skmix_core::{MediaError, VideoFrame};
 use wgpu::{Adapter, Backends, BufferUsages as Usage, Device, Queue, TextureView};
 
 use crate::{ProgramFrame, ProgramPools, RenderJob, SLATE};
-use blend::Blend;
+use blend::StreamPack;
 use processing::{Pipelines, Surface};
 use transfer::{buffer, Readback, Timer, PACKED_BYTES, RING};
 
@@ -34,6 +35,24 @@ pub struct GpuViews {
     pub program: Arc<TextureView>,
 }
 
+#[cfg(feature = "mem-diag")]
+impl GpuViews {
+    /// Sample on a telemetry thread even when the GUI has taken the latest
+    /// frame. A weak device reference cannot delay teardown of GPU resources.
+    pub fn allocator_probe(&self) -> impl Fn() -> Option<[u64; 4]> + Send + Sync + 'static {
+        let device = Arc::downgrade(&self.device);
+        move || {
+            let report = device.upgrade()?.generate_allocator_report()?;
+            Some([
+                report.total_allocated_bytes,
+                report.total_reserved_bytes,
+                report.allocations.len() as u64,
+                report.blocks.len() as u64,
+            ])
+        }
+    }
+}
+
 pub struct GpuBackend {
     instance: Arc<wgpu::Instance>,
     download: [bool; VIEW_PAGES],
@@ -44,7 +63,8 @@ pub struct GpuBackend {
     pipelines: Pipelines,
     surfaces: [Surface; SLATE + 1],
     packed: wgpu::Buffer,
-    blend: Option<Blend>,
+    stream: Option<StreamPack>,
+    dither: [DitherMode; 2],
     timer: Option<Timer>,
     readbacks: [Readback; RING],
     first: usize,
@@ -129,7 +149,8 @@ impl GpuBackend {
             pipelines,
             surfaces,
             packed,
-            blend: None,
+            stream: None,
+            dither: [DitherMode::StaticOrdered; 2],
             timer,
             readbacks,
             first: 0,
@@ -137,15 +158,29 @@ impl GpuBackend {
         })
     }
 
-    pub(super) fn set_blend(&mut self, enabled: bool, capacity: usize) -> Result<(), MediaError> {
-        if enabled == self.blend.is_some() {
-            return Ok(());
-        }
+    pub(super) fn set_stream(
+        &mut self,
+        mode: StreamFpsMode,
+        dither: [DitherMode; 2],
+        pools: &ProgramPools,
+    ) -> Result<(), MediaError> {
         debug_assert_eq!(self.pending, 0);
+        self.dither = dither;
+        let separate = mode == StreamFpsMode::HalfRateBlend || dither[0] != dither[1];
+        let resize = separate != self.stream.is_some();
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        self.blend =
-            enabled.then(|| Blend::new(&self.device, &self.pipelines, &self.surfaces, capacity));
-        self.readbacks = std::array::from_fn(|_| Readback::new(&self.device, enabled));
+        self.stream = separate.then(|| {
+            pools.prepare_stream();
+            StreamPack::new(
+                &self.device,
+                self.pipelines.nv12(dither[0]),
+                &self.surfaces,
+                mode,
+            )
+        });
+        if resize {
+            self.readbacks = std::array::from_fn(|_| Readback::new(&self.device, separate));
+        }
         if let Some(error) = pollster::block_on(self.device.pop_error_scope()) {
             return Err(MediaError::Fatal(error.to_string()));
         }
@@ -199,10 +234,15 @@ impl GpuBackend {
     /// # Errors
     /// Returns queue pressure without waiting for any pending GPU work.
     pub fn submit(&mut self, job: RenderJob) -> Result<(), MediaError> {
-        self.submit_for(job, true)
+        self.submit_for(job, true, [true; 2])
     }
 
-    pub(super) fn submit_for(&mut self, job: RenderJob, readback: bool) -> Result<(), MediaError> {
+    pub(super) fn submit_for(
+        &mut self,
+        job: RenderJob,
+        readback: bool,
+        lanes: [bool; 2],
+    ) -> Result<(), MediaError> {
         let index = self.next()?;
         if readback && self.pending >= RING {
             return Err(MediaError::QueueFull);
@@ -229,10 +269,12 @@ impl GpuBackend {
                 surface.process(&mut pass, &self.pipelines);
             }
             if readback {
-                self.surfaces[job.source()].pack(&mut pass, &self.pipelines, job.uyvy);
-                self.blend
+                let [stream, record] = self.dither;
+                let primary = if lanes[1] { record } else { stream };
+                self.surfaces[job.source()].pack(&mut pass, &self.pipelines, job.uyvy, primary);
+                self.stream
                     .as_mut()
-                    .and_then(|b| b.record(&mut pass, &self.pipelines, job))
+                    .and_then(|b| b.record(&mut pass, self.pipelines.nv12(stream), job, lanes))
             } else {
                 None
             }
@@ -252,7 +294,7 @@ impl GpuBackend {
             surface.recycle(index);
         }
         if readback {
-            slot.request(job);
+            slot.request(job, lanes);
         }
         self.pending += 1;
         Ok(())

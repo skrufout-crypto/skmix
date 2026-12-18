@@ -9,10 +9,10 @@ use std::{
     time::Duration,
 };
 
-use skmix_core::{FramePool, MediaError, PixelFormat};
+use skmix_core::{MediaError, PixelFormat};
 use wgpu::{Buffer, BufferUsages as Usage, CommandEncoder, Device, MapMode};
 
-use super::blend::BlendFrame;
+use super::blend::StreamFrame;
 use crate::{ProgramFrame, ProgramPools, RenderJob, NV12_BYTES, UYVY_BYTES};
 
 pub(super) const RING: usize = 3;
@@ -126,13 +126,13 @@ impl Timer {
 
 pub(super) struct Readback {
     page: Page,
-    job: Option<RenderJob>,
-    stream: Option<(RenderJob, FramePool)>,
+    job: Option<(RenderJob, [bool; 2])>,
+    stream: Option<RenderJob>,
 }
 
 impl Readback {
-    pub(super) fn new(device: &Device, blend: bool) -> Self {
-        let stream_bytes = if blend { NV12_BYTES as u64 } else { 0 };
+    pub(super) fn new(device: &Device, separate: bool) -> Self {
+        let stream_bytes = if separate { NV12_BYTES as u64 } else { 0 };
         Self {
             page: Page {
                 buffer: buffer(
@@ -154,7 +154,7 @@ impl Readback {
         packed: &Buffer,
         timer: Option<&Timer>,
         uyvy: bool,
-        stream: Option<BlendFrame<'_>>,
+        stream: Option<StreamFrame<'_>>,
     ) {
         let bytes = if uyvy {
             PACKED_BYTES
@@ -181,12 +181,12 @@ impl Readback {
                 bytes + TIMING_BYTES,
                 NV12_BYTES as u64,
             );
-            (frame.job, frame.pool.clone())
+            frame.job
         });
     }
 
-    pub(super) fn request(&mut self, job: RenderJob) {
-        self.job = Some(job);
+    pub(super) fn request(&mut self, job: RenderJob, lanes: [bool; 2]) {
+        self.job = Some((job, lanes));
         self.page.remap(MapMode::Read);
     }
 
@@ -199,7 +199,7 @@ impl Readback {
         timer: Option<&Timer>,
         pools: &ProgramPools,
     ) -> Result<ProgramFrame, MediaError> {
-        let job = self.job.take().ok_or(MediaError::Disconnected)?;
+        let (job, lanes) = self.job.take().ok_or(MediaError::Disconnected)?;
         let size = NV12_BYTES + if job.uyvy { UYVY_BYTES } else { 0 };
         let bytes = self.page.buffer.slice(..).get_mapped_range();
         let gpu_ns = timer.and_then(|t| t.elapsed(&bytes[size..size + 16]));
@@ -211,9 +211,11 @@ impl Readback {
         });
         let stream = self.stream.take();
         let frame = frame.and_then(|mut native| {
-            let Some((stamp, pool)) = stream else {
+            native.nv12_lanes = lanes;
+            let Some(stamp) = stream else {
                 return Ok(native);
             };
+            let pool = pools.stream_nv12().ok_or(MediaError::Disconnected)?;
             if let Some(mut dst) = pool.try_acquire() {
                 let start = size + 16;
                 dst.as_mut_slice()
@@ -221,9 +223,11 @@ impl Readback {
                 native.stream_nv12 = Some(stamp.wrap(dst, PixelFormat::Nv12)?);
             } else {
                 // Never drop or block independent recording on a slow encoder.
+                // Nor substitute its quantizer for the missing stream frame.
+                native.nv12_lanes[0] = false;
                 let drops = pool.stats().acquire_failures;
                 if drops.is_power_of_two() {
-                    tracing::warn!(drops, "half-rate stream pool exhausted");
+                    tracing::warn!(drops, "stream NV12 pool exhausted");
                 }
             }
             Ok(native)

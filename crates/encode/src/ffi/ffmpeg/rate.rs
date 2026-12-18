@@ -1,5 +1,4 @@
-//! H.264 rate accounting is shared across context boundaries. Never include
-//! our filler NALs when checking whether a native rate update took effect.
+//! Rate accounting, MPEG-TS padding and continuity across H.264 encoders.
 use super::storage::Payloads;
 use skmix_config::{RateControl, VideoEncodeProfile};
 use skmix_core::{EncodedPacket, MediaError};
@@ -10,61 +9,69 @@ pub(super) struct Rate {
     balance: i64,
     scratch: Vec<u8>,
     padded: Payloads,
-    test: Option<Test>,
 }
 
-struct Test {
-    first_pts: i64,
+/// Monitor a native NVENC CBR change independently of the control queue.
+/// The driver can report successful reconfiguration but keep its old VBV.
+#[derive(Default)]
+pub(super) struct Watchdog {
+    target: u32,
+    start: i64,
     duration: u64,
-    bits: u64,
+    bytes: u64,
+    missed: bool,
+    stalled: bool,
+}
+
+impl Watchdog {
+    pub fn arm(&mut self, pts: i64, target: u32) {
+        *self = Self {
+            target,
+            start: pts.saturating_add(2 * 90_000),
+            ..Self::default()
+        };
+    }
+
+    pub fn observe(&mut self, dts: i64, duration: i64, bytes: usize) {
+        if self.target == 0 || dts < self.start {
+            return;
+        }
+        // Every supported frame rate divides ten seconds exactly.
+        self.duration += duration.unsigned_abs();
+        self.bytes += bytes as u64;
+        if self.duration < 10 * 90_000 {
+            return;
+        }
+        let actual = self.bytes * 720;
+        let expected = u64::from(self.target) * self.duration;
+        let missed = actual.abs_diff(expected) * 4 > expected;
+        if missed {
+            tracing::warn!(
+                target = self.target,
+                kbps = actual / self.duration,
+                repeated = self.missed,
+                "NVENC bitrate outside 25% tolerance"
+            );
+        }
+        if missed && self.missed {
+            self.stalled = true;
+            self.target = 0;
+        }
+        self.missed = missed;
+        self.bytes = 0;
+        self.duration = 0;
+    }
+
+    pub fn take_stalled(&mut self) -> bool {
+        std::mem::take(&mut self.stalled)
+    }
 }
 
 impl Rate {
-    pub fn start_if_needed(&mut self, pts: i64) -> bool {
-        if self.test.is_some() {
-            return false;
-        }
-        self.reset(Some(pts));
-        true
-    }
-    pub fn end_test(&mut self) {
-        self.test = None;
-    }
-    pub fn reset(&mut self, verify_at: Option<i64>) {
+    pub fn reset(&mut self) {
         self.balance = 0;
-        self.test = verify_at.map(|first_pts| Test {
-            first_pts,
-            duration: 0,
-            bits: 0,
-        });
     }
-    pub fn observe(&mut self, p: &EncodedPacket) {
-        if let Some(t) = &mut self.test {
-            // Exclude the IDR and first half second of VBV convergence.
-            if p.pts.0.saturating_sub(t.first_pts) >= 45_000 {
-                t.duration += p.duration_90k.unsigned_abs();
-                t.bits += p.data.len() as u64 * 8;
-            }
-        }
-    }
-    pub fn verified(&mut self, profile: &VideoEncodeProfile) -> Option<bool> {
-        let test = self.test.as_ref()?;
-        if test.duration < 135_000 {
-            return None;
-        }
-        let target = u64::from(profile.bitrate_kbps);
-        let kbps = test.bits * 90 / test.duration;
-        self.test = None;
-        let ok = kbps.abs_diff(target) * 100 <= target * 15;
-        if !ok {
-            tracing::warn!(
-                target,
-                kbps,
-                "native CBR change not confirmed, preparing a fresh context"
-            );
-        }
-        Some(ok)
-    }
+
     pub fn pad(&mut self, p: &mut EncodedPacket, profile: &VideoEncodeProfile) {
         if profile.rate_control != RateControl::Cbr {
             return;
@@ -96,16 +103,10 @@ pub(super) struct Timeline {
     splice: Option<i64>,
 }
 
+#[cfg(test)]
 fn has_nal(data: &[u8], kind: u8) -> bool {
     data.windows(4)
         .any(|s| s[..3] == [0, 0, 1] && s[3] & 31 == kind)
-}
-
-pub(super) fn signature(bytes: &[u8]) -> Option<[u8; 3]> {
-    bytes
-        .windows(7)
-        .find(|s| s[..3] == [0, 0, 1] && s[3] & 31 == 7)
-        .map(|s| [s[4], s[5], s[6]])
 }
 
 impl Timeline {
@@ -117,18 +118,20 @@ impl Timeline {
             if !p.is_keyframe || p.pts.0 != first {
                 return Err(MediaError::UnsupportedFormat);
             }
-            if !has_nal(&p.data, 7) || !has_nal(&p.data, 8) {
-                let mut joined = Vec::with_capacity(header.len() + p.data.len());
-                joined.extend_from_slice(header);
-                joined.extend_from_slice(&p.data);
-                p.data = std::sync::Arc::new(joined);
-            }
             if let Some(prev) = self.dts {
                 self.offset = prev
                     .checked_add(p.duration_90k)
                     .and_then(|next| next.checked_sub(p.dts.0))
                     .ok_or(MediaError::SizeOverflow)?;
             }
+        }
+        // Each muxer independently compares the pair against its last
+        // sequence header, including after a reconnect or a dropped IDR.
+        if p.is_keyframe && crate::avc_parameter_sets(&p.data).is_none() {
+            let mut joined = Vec::with_capacity(header.len() + p.data.len());
+            joined.extend_from_slice(header);
+            joined.extend_from_slice(&p.data);
+            p.data = std::sync::Arc::new(joined);
         }
         let dts = p
             .dts
@@ -169,7 +172,7 @@ mod tests {
     fn replacement_injects_parameter_sets_and_preserves_decode_order() {
         let mut clock = Timeline::default();
         let header = [0, 0, 0, 1, 0x67, 100, 0, 42, 0, 0, 1, 0x68, 1];
-        assert_eq!(signature(&header), Some([100, 0, 42]));
+        assert_eq!(crate::avc_parameter_sets(&header).unwrap().0[3], 42);
         clock.emit(&mut packet(29), &header).unwrap();
         clock.splice(45_000);
         let mut p = packet(30);
@@ -224,25 +227,60 @@ mod tests {
     }
 
     #[test]
-    fn strict_budget_does_not_hide_an_ignored_native_update() {
+    fn strict_transport_stream_budget() {
         let mut profile = AppConfig::default().encode.stream;
         profile.rate_control = RateControl::Cbr;
         profile.set_bitrate_kbps(6000).unwrap();
         let mut rate = Rate::default();
-        rate.reset(Some(0));
+        rate.reset();
         let mut bytes = 0;
         for i in 0..120 {
             let mut p = packet(i);
-            rate.observe(&p);
             rate.pad(&mut p, &profile);
             assert!(has_nal(&p.data, 12));
             bytes += p.data.len();
         }
         assert_eq!(bytes, 1_500_000);
-        assert_eq!(rate.verified(&profile), Some(false));
         profile.rate_control = RateControl::Vbr;
         let mut p = packet(121);
         rate.pad(&mut p, &profile);
         assert_eq!(p.data.len(), 5);
+    }
+
+    #[test]
+    fn nvenc_watchdog_needs_two_complete_consecutive_bad_windows_and_fires_once() {
+        for size in [14_999, 25_001] {
+            let mut dog = Watchdog::default();
+            dog.arm(0, 8000);
+            // 50p target = 20,000 B/frame. Exclude two seconds of warmup,
+            // ignore exact +/-25%, and break the streak on a good window.
+            for i in -10..100 {
+                dog.observe(i * 1800, 1800, size);
+            }
+            let mut n = 100;
+            for bytes in [size, 15_000, size, 25_000, size, 20_000, size, size] {
+                for _ in 0..500 {
+                    dog.observe(n * 1800, 1800, bytes);
+                    n += 1;
+                    assert_eq!(dog.take_stalled(), n == 4100);
+                }
+            }
+            for _ in 0..1000 {
+                dog.observe(n * 1800, 1800, size);
+                n += 1;
+            }
+            assert!(!dog.take_stalled());
+            dog.arm(n * 1800, 4000);
+            for _ in 0..1000 {
+                dog.observe(n * 1800, 1800, 20_000);
+                n += 1;
+            }
+            dog.arm(n * 1800, 7000);
+            for _ in 0..600 {
+                dog.observe(n * 1800, 1800, 20_000);
+                n += 1;
+            }
+            assert!(!dog.take_stalled());
+        }
     }
 }

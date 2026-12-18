@@ -2,6 +2,8 @@
 #![deny(unsafe_code)]
 
 mod crash;
+#[cfg(all(windows, feature = "mem-diag"))]
+pub use os::memory;
 #[allow(unsafe_code)]
 mod os;
 pub use crash::{failed, install_crash_handler};

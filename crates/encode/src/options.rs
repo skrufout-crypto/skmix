@@ -5,7 +5,7 @@ use skmix_core::{FrameRate, MediaError};
 mod tests;
 
 mod negotiation;
-pub(crate) use negotiation::{negotiate, Candidate, ORDER};
+pub(crate) use negotiation::{negotiate, Candidate, Usage, ORDER};
 
 pub(crate) type Options = Vec<(&'static str, String)>;
 
@@ -109,10 +109,8 @@ fn x264(p: &VideoEncodeProfile) -> Result<Options, MediaError> {
     ));
     let mut params = String::from("force-cfr=1:scenecut=0:open-gop=0:annexb=1");
     if p.rate_control == Cbr {
-        // libx264 has no hard access-unit size option. Reduce the I/P QP
-        // bias instead of truncating NALs. A new HRD requires a new SPS.
-        args.push(("nal-hrd", "cbr".into()));
-        params.push_str(":filler=1:ipratio=1.1");
+        // Keep the VBV, but leave HRD disabled for in-place bitrate edits.
+        params.push_str(":ipratio=1.1");
     }
     args.push(("x264-params", params));
     match p.rate_control {
@@ -140,6 +138,7 @@ fn nvenc(p: &VideoEncodeProfile, compatible: bool) -> Result<Options, MediaError
     }
     args.push(("preset", if compatible { "p4" } else { speed }.into()));
     args.push(("forced-idr", "1".into()));
+    args.push(("no-scenecut", "1".into()));
     args.push((
         "rc",
         match p.rate_control {
@@ -156,10 +155,6 @@ fn nvenc(p: &VideoEncodeProfile, compatible: bool) -> Result<Options, MediaError
         args.push(("strict_gop", "1".into()));
     }
     if !compatible {
-        if p.rate_control == Cbr {
-            args.push(("cbr_padding", "1".into()));
-            args.push(("no-scenecut", "1".into()));
-        }
         args.push((
             "multipass",
             if p.multipass { "fullres" } else { "disabled" }.into(),
@@ -202,12 +197,7 @@ fn qsv(p: &VideoEncodeProfile, compatible: bool) -> Result<Options, MediaError> 
     }
     args.push(("preset", speed.into()));
     args.push(("forced_idr", "1".into()));
-    if p.rate_control == RateControl::Cbr {
-        // FFmpeg translates positive strict_std_compliance into QSV's
-        // MFX_CODINGOPTION_ON for NalHrdConformance.
-        args.push(("strict", "strict".into()));
-        args.push(("adaptive_i", "0".into()));
-    }
+    args.push(("adaptive_i", "0".into()));
     if !compatible && p.rate_control == Vbr && p.lookahead_frames > 0 {
         args.push(("look_ahead", "1".into()));
         args.push(("look_ahead_depth", p.lookahead_frames.to_string()));
@@ -232,6 +222,7 @@ fn amf(p: &VideoEncodeProfile, compatible: bool) -> Result<Options, MediaError> 
     };
     args.push(("quality", speed.into()));
     args.push(("forced_idr", "1".into()));
+    args.push(("pa_scene_change_detection_enable", "0".into()));
     args.push((
         "rc",
         match p.rate_control {
@@ -242,8 +233,6 @@ fn amf(p: &VideoEncodeProfile, compatible: bool) -> Result<Options, MediaError> 
         .into(),
     ));
     if p.rate_control == Cbr && !compatible {
-        args.push(("enforce_hrd", "1".into()));
-        args.push(("filler_data", "1".into()));
         args.push(("frame_skipping", "0".into()));
     }
     if p.rate_control == Cqp {

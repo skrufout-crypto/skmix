@@ -48,6 +48,10 @@ mod bench {
     impl MixerSink for Inbox {
         fn audio(&mut self, _: AudioFrame) {}
 
+        fn nv12_lanes(&self) -> [bool; 2] {
+            [true, false]
+        }
+
         fn video(&mut self, frame: ProgramFrame) {
             assert_eq!(frame.job.source(), 0);
             // Preserve every picture for objective scoring, but explicitly
@@ -189,13 +193,17 @@ mod bench {
         let params: EncodeConfig = serde_json::from_reader(File::open(&args[1]).unwrap()).unwrap();
         let frames = preload(Path::new(&args[0]));
         let count = frames.len();
-        let cfg = AppConfig::sports(RATE);
+        let mut cfg = AppConfig::sports(RATE);
+        // This fixture always scores the native 60p stream, one frame per tick.
+        cfg.encode.stream_dither = params.stream_dither;
         let engine = MixerEngine::new(
             &cfg.project,
             BackendChoice::Gpu,
             ProgramPools::new(22),
             false,
         )
+        .unwrap()
+        .with_encode(&cfg.encode)
         .unwrap();
         let (sources, inputs): (Vec<_>, Vec<_>) = (0..4).map(|_| InputSender::new(4)).unzip();
         let inputs = inputs.try_into().unwrap_or_else(|_| unreachable!());

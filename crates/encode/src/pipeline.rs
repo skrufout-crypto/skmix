@@ -1,11 +1,12 @@
 //! Independent codec owners. Only a short sender swap is shared with the
 //! mixer. Device probing, initialisation, flushing and joins are off that path.
-use crate::{CodecConfig, PacketQueue, VideoEncoder};
+use crate::{options::Usage, CodecConfig, PacketQueue, VideoEncoder};
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use skmix_config::{EncodeConfig, RecordingMode, StreamFpsMode, VideoBackend, VideoEncodeProfile};
 use skmix_core::{
-    AudioBusId, AudioFrame, EncodedPacket, FrameRate, MediaError, OutputId, StreamKind, VideoFrame,
+    AudioBusId, AudioFrame, EncodedPacket, FramePool, FrameRate, MediaError, OutputId, StreamKind,
+    VideoFrame,
 };
 use std::{
     sync::{
@@ -75,6 +76,7 @@ pub struct EncodeStats {
 
 enum Work {
     Preroll(Sender<Result<(), MediaError>>),
+    Share(Instant, Sender<Result<(), MediaError>>),
     Video(VideoFrame, Instant, bool),
     Audio(aac::Unit),
 }
@@ -116,6 +118,7 @@ struct Ingress {
     fps: FrameRate,
     seen: AtomicBool,
     latest_pts: AtomicI64,
+    handover: Option<FramePool>,
 }
 
 impl Ingress {
@@ -126,6 +129,7 @@ impl Ingress {
             fps,
             seen: AtomicBool::new(false),
             latest_pts: AtomicI64::new(i64::MIN),
+            handover: None,
         }
     }
 
@@ -135,7 +139,11 @@ impl Ingress {
         stream: Option<&'a VideoFrame>,
     ) -> Result<Option<&'a VideoFrame>, MediaError> {
         if self.mode.is_native() {
-            return Ok(Some(native));
+            let frame = stream.unwrap_or(native);
+            if frame.pts != native.pts {
+                return Err(MediaError::InvalidConfig("unaligned stream PTS".into()));
+            }
+            return Ok(Some(frame));
         }
         // Use the common clock, not the number of frames in this queue.
         // A late attach or lost tick must never invert the phase of a pair.
@@ -169,6 +177,8 @@ struct Lane {
     tx: RwLock<Option<Ingress>>,
     outputs: RwLock<Routes>,
     boundary: Mutex<RecordBoundary>,
+    // Reserve only this SRT lane while the codec owner promotes it.
+    promotion: Mutex<Option<Instant>>,
     meter: Mutex<EncoderStats>,
     key: AtomicBool,
     // Coalesce edits without consuming a video/audio slot.
@@ -178,6 +188,75 @@ struct Lane {
     clips: AtomicU64,
 }
 impl Lane {
+    // A cold QSV session can take 1s to open after the old GOP is
+    // drained. The mixer has just 16 Program buffers. Copy only during a
+    // slow hardware handover, using temporary storage owned by this lane.
+    fn begin_handover(&self, backend: VideoBackend) -> bool {
+        let fraction = match backend {
+            VideoBackend::Qsv => 3,
+            VideoBackend::MediaFoundation => 1,
+            _ => return false,
+        };
+        let Some(fps) = self.tx.read().as_ref().map(|t| t.fps.fps_num()) else {
+            return false;
+        };
+        let capacity = (fps * fraction).div_ceil(3) as usize;
+        let spare = FramePool::new("encoder-handover", capacity, 2048 * 1620);
+        if let Some(tx) = self.tx.write().as_mut() {
+            tx.handover = Some(spare);
+        }
+        true
+    }
+
+    fn end_handover(&self) {
+        // Never allocate or release the payloads under the ingress lock.
+        let spare = self.tx.write().as_mut().and_then(|tx| tx.handover.take());
+        drop(spare);
+    }
+
+    fn share_if_srt_only(&self, ctrl: &mut MutexGuard<'_, Controller>) -> Result<(), MediaError> {
+        let routes = self.outputs.read();
+        if routes[OutputId::Srt.index()].is_none() || routes.iter().flatten().count() != 1 {
+            return Ok(());
+        }
+        drop(routes);
+        let mut reserved = self.promotion.lock();
+        if reserved.is_some() {
+            return Err(MediaError::QueueFull);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (ack, result) = bounded(1);
+        self.tx
+            .read()
+            .as_ref()
+            .ok_or(MediaError::Disconnected)?
+            .sender
+            .try_send(Work::Share(deadline, ack))
+            .map_err(|e| match e {
+                TrySendError::Full(_) => MediaError::QueueFull,
+                TrySendError::Disconnected(_) => MediaError::Disconnected,
+            })?;
+        *reserved = Some(deadline);
+        drop(reserved);
+        // Shutdown and final detachment must remain able to revoke the
+        // reservation and drain the worker while this caller is waiting.
+        let answer = MutexGuard::unlocked(ctrl, || result.recv_deadline(deadline));
+        let mut reserved = self.promotion.lock();
+        if *reserved != Some(deadline) {
+            return Err(MediaError::Disconnected);
+        }
+        *reserved = None;
+        match answer {
+            Ok(result) => result,
+            Err(error) if error.is_timeout() => Err(MediaError::Timeout),
+            Err(_) => Err(MediaError::Disconnected),
+        }
+    }
+
+    fn promotion_active(&self, deadline: Instant) -> bool {
+        *self.promotion.lock() == Some(deadline) && Instant::now() < deadline
+    }
+
     fn send(
         &self,
         build: impl FnOnce(&Ingress) -> Result<Option<Work>, MediaError>,
@@ -187,14 +266,25 @@ impl Lane {
         let Some(tx) = guard.as_ref() else {
             return Ok(());
         };
-        let Some(work) = build(tx).inspect_err(|_| {
+        let Some(mut work) = build(tx).inspect_err(|_| {
             dropped.fetch_add(1, Ordering::Relaxed);
         })?
         else {
             return Ok(());
         };
-        let pts = match &work {
-            Work::Video(frame, _, _) => Some(frame.pts.0),
+        let pts = match &mut work {
+            Work::Video(frame, _, _) => {
+                if let Some(mut lease) = tx.handover.as_ref().and_then(FramePool::try_acquire) {
+                    if let (Some(dst), Some(src)) = (
+                        lease.as_mut_slice().get_mut(..frame.valid_bytes),
+                        frame.buffer.as_slice().get(..frame.valid_bytes),
+                    ) {
+                        dst.copy_from_slice(src);
+                        frame.buffer = lease.into_shared();
+                    }
+                }
+                Some(frame.pts.0)
+            }
             _ => None,
         };
         tx.sender.try_send(work).map_err(|error| {
@@ -283,20 +373,16 @@ impl EncodeHandle {
     /// has an active consumer. Conservatively keep it during startup.
     #[must_use]
     pub fn needs_video(&self) -> bool {
-        self.lanes
-            .iter()
-            .any(|lane| lane.tx.try_read().is_none_or(|tx| tx.is_some()))
+        self.video_lanes().contains(&true)
     }
 
-    fn submit(
-        &self,
-        mut send: impl FnMut(&Lane) -> Result<(), MediaError>,
-    ) -> Result<(), MediaError> {
-        let mut result = Ok(());
-        for lane in &self.lanes {
-            result = result.and(send(lane));
-        }
-        result
+    /// Sample before packing. Stream (including shared recording), then
+    /// independent recording. Never block the clock on an output change.
+    #[must_use]
+    pub fn video_lanes(&self) -> [bool; 2] {
+        self.lanes
+            .each_ref()
+            .map(|lane| lane.tx.try_read().is_none_or(|tx| tx.is_some()))
     }
     /// # Errors
     /// A busy or failed encoder rejected the frame. Other lanes still receive it.
@@ -306,7 +392,7 @@ impl EncodeHandle {
 
     /// Submit every Program tick. GPU Blend supplies the result of a pair
     /// alongside the second tick, timestamped at the first one. Decimation
-    /// reuses the native NV12 allocation unless a stream frame was supplied.
+    /// and native streaming share Program unless a stream frame was supplied.
     /// # Errors
     /// Reports a missing blend, invalid PTS or lane pressure independently
     /// of delivery to the native recording lane.
@@ -315,12 +401,29 @@ impl EncodeHandle {
         native: &VideoFrame,
         stream: Option<&VideoFrame>,
     ) -> Result<(), MediaError> {
+        self.try_video_lanes(native, stream, [true; 2])
+    }
+
+    /// Route a completed GPU readback only to the lanes it was packed for.
+    /// A newly attached consumer must not get a previous tick's other dither.
+    /// # Errors
+    /// See [`Self::try_video_pair`].
+    pub fn try_video_lanes(
+        &self,
+        native: &VideoFrame,
+        stream: Option<&VideoFrame>,
+        lanes: [bool; 2],
+    ) -> Result<(), MediaError> {
         // Associate a request with the first submission *after* the command.
         // Already queued frames can then finish without moving the IDR back.
-        self.submit(|l| {
-            l.send(
+        let mut result = Ok(());
+        for ((l, enabled), alternate) in self.lanes.iter().zip(lanes).zip([stream, None]) {
+            if !enabled {
+                continue;
+            }
+            result = result.and(l.send(
                 |tx| {
-                    let Some(selected) = tx.select(native, stream)? else {
+                    let Some(selected) = tx.select(native, alternate)? else {
                         return Ok(None);
                     };
                     let mut frame = selected.clone();
@@ -334,8 +437,9 @@ impl EncodeHandle {
                     )))
                 },
                 &l.lost_v,
-            )
-        })
+            ));
+        }
+        result
     }
     /// # Errors
     /// Returns per-ingest pressure or a worker failure without waiting.
@@ -608,6 +712,10 @@ impl EncodePipeline {
         if lane.outputs.read()[id.index()].is_some() {
             return Err(MediaError::InvalidConfig("output already attached".into()));
         }
+        lane.share_if_srt_only(&mut ctrl)?;
+        if ctrl.stopped || ctrl.workers[index].as_ref().is_some_and(|w| w.failed(lane)) {
+            return Err(MediaError::Disconnected);
+        }
         ctrl.audio.start(&self.handle.audio, &self.handle.lanes)?;
         ctrl.token = ctrl.token.wrapping_add(1).max(1);
         let token = ctrl.token;
@@ -637,9 +745,17 @@ impl EncodePipeline {
             if !mode.is_native() {
                 profile.keyint_sec = 2;
             }
-            let (worker, tx) = spawn(lane, profile, fps, audio, index).inspect_err(|_| {
-                let _ = self.handle.audio.remove(id);
-            })?;
+            let usage = if index == 1 {
+                Usage::Archive
+            } else if id == OutputId::Srt {
+                Usage::TransportStream
+            } else {
+                Usage::Shared
+            };
+            let (worker, tx) =
+                spawn(lane, profile, fps, audio, index, usage).inspect_err(|_| {
+                    let _ = self.handle.audio.remove(id);
+                })?;
             let config = worker.config.lock().clone();
             *slot = Some(worker);
             (config, Some(Ingress::new(tx, mode, fps)))
@@ -706,6 +822,7 @@ impl EncodePipeline {
             lane.outputs.write()[id.index()] = None;
             return result;
         }
+        lane.promotion.lock().take();
         let audio = self.handle.audio.remove(id);
         lane.tx.write().take();
         audio.and(join(&mut ctrl.workers[index], lane, deadline))
@@ -786,6 +903,9 @@ impl EncodePipeline {
         let mut ctrl = self.control.lock();
         let first = !ctrl.stopped;
         ctrl.stopped = true;
+        for lane in &self.handle.lanes {
+            lane.promotion.lock().take();
+        }
         let audio_start = Instant::now();
         let audio = ctrl.audio.stop(&self.handle.audio, drain_by);
         if first || audio.is_err() {
@@ -889,10 +1009,12 @@ fn spawn(
     fps: FrameRate,
     audio: aac::Header,
     index: usize,
+    usage: Usage,
 ) -> Result<(Worker, Sender<Work>), MediaError> {
     // Each pending video tick can also produce a packet on three buses.
     let depth = match profile.backend {
-        VideoBackend::Qsv | VideoBackend::Auto => 32,
+        VideoBackend::Qsv | VideoBackend::Auto => 60,
+        VideoBackend::MediaFoundation => 32,
         _ => MAX_PENDING,
     };
     let (tx, rx) = bounded(depth * 4);
@@ -902,7 +1024,7 @@ fn spawn(
     let join = thread::Builder::new()
         .name(["stream-encoder", "record-encoder"][index].into())
         .spawn(move || {
-            let mut video = VideoEncoder::new(&profile, fps)?;
+            let mut video = VideoEncoder::with_usage(&profile, fps, usage)?;
             let mut meter = Meter::new(video.backend(), &video, &audio, fps);
             *shared.meter.lock() = meter.stats.clone();
             let config = Arc::new(Mutex::new(CodecConfig {
@@ -964,25 +1086,27 @@ fn run(
     meter: &mut Meter,
     config: &Mutex<CodecConfig>,
 ) -> Result<(), MediaError> {
+    let mut staging = false;
     for event in rx {
         match event {
             Work::Video(frame, at, key) => {
-                if !video.reconfig_pending() {
-                    let requested = lane.requested.try_lock().and_then(|mut slot| {
-                        let edit = slot.take()?;
-                        lane.meter.lock().pending = true;
-                        Some(edit)
-                    });
-                    if let Some(rate) = requested {
-                        if let Err(error) = video.request_rate(rate) {
-                            meter.reject_rate();
-                            tracing::warn!(?rate, %error, "encoder kept previous bitrate");
-                        }
+                let requested = lane.requested.try_lock().and_then(|mut slot| {
+                    let edit = slot.take()?;
+                    lane.meter.lock().pending = true;
+                    Some(edit)
+                });
+                if let Some(rate) = requested {
+                    if let Err(error) = video.request_rate(rate) {
+                        meter.reject_rate();
+                        tracing::warn!(?rate, %error, "encoder kept previous bitrate");
                     }
                 }
                 meter.begin(frame.pts, at);
                 let start = Instant::now();
                 let changing = video.reconfig_pending();
+                if !staging && video.replacing(key) {
+                    staging = lane.begin_handover(video.backend());
+                }
                 video.encode(&frame, key, |pkt| meter.video(lane, pkt))?;
                 if changing && !video.reconfig_pending() {
                     // A CBR change can replace the HRD in SPS. Late
@@ -995,9 +1119,39 @@ fn run(
                 meter.frame_done(start.elapsed());
             }
             Work::Audio(unit) => meter.audio(lane, unit),
+            Work::Share(deadline, ack) => {
+                if !staging && video.dedicated_ts() && lane.promotion_active(deadline) {
+                    staging = lane.begin_handover(video.backend());
+                }
+                // A stale request must never drain a still-live SRT stream.
+                // Check again after any temporary handover pool allocation.
+                if lane.promotion_active(deadline) {
+                    let accepted = video.share(|pkt| meter.video(lane, pkt))?;
+                    {
+                        let mut cfg = config.lock();
+                        cfg.video_kbps = video.bitrate_kbps();
+                        cfg.video_extradata = video.extradata().to_vec();
+                    }
+                    meter.sync_rate(video);
+                    // attach() can read telemetry as soon as the acknowledgement
+                    // arrives, including when there are no subsequent frames.
+                    *lane.meter.lock() = meter.stats.clone();
+                    let _ = ack.send(if accepted {
+                        Ok(())
+                    } else {
+                        Err(MediaError::UnsupportedFormat)
+                    });
+                } else {
+                    let _ = ack.send(Err(MediaError::Timeout));
+                }
+            }
             Work::Preroll(ack) => {
                 let _ = ack.send(video.preroll());
             }
+        }
+        if staging && rx.len() < 4 {
+            lane.end_handover();
+            staging = false;
         }
         *lane.meter.lock() = meter.stats.clone();
     }

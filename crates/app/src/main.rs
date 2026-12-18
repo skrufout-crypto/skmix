@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "mem-diag")]
+#[global_allocator]
+static ALLOC: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
+
 use app::{AppController, Launch};
 use std::{
     error::Error,
@@ -32,10 +36,17 @@ enum SportsRate {
     Fps60,
 }
 
+// The packager verifies the executable itself, independently of its feature list.
+const BUILD_VERSION: &str = if cfg!(feature = "mem-diag") {
+    concat!(env!("CARGO_PKG_VERSION"), "+mem-diag")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
 // Independent clap switches include the hidden crash-handler self-test.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Parser)]
-#[command(version, about = "SKMIX • native 1080p production switcher")]
+#[command(name = "skmix", version = BUILD_VERSION, about = "SKMIX • native 1080p production switcher")]
 struct Cli {
     /// Offline field profile from this portable installation.
     #[cfg(feature = "ffmpeg")]
@@ -79,6 +90,10 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     metrics: Option<PathBuf>,
 
+    /// Exercise cuts and live bitrate changes on a disposable loopback profile.
+    #[arg(long, hide = true, requires_all = ["config", "seconds", "metrics"])]
+    qualify_local: bool,
+
     /// Exercise local crash diagnostics in an isolated test process.
     #[arg(long, hide = true, group = "operation")]
     check_crash_handler: bool,
@@ -120,6 +135,20 @@ fn init_logging(cli: &Cli) -> AppResult<WorkerGuard> {
     Ok(guard)
 }
 
+fn read_session(cli: &Cli, session: &std::path::Path) -> AppResult<(AppConfig, bool)> {
+    if cli.config.is_some() || session.exists() || session.with_extension("toml.bak").exists() {
+        let loaded = load_with_fallback(session)?;
+        if cli.qualify_local && loaded.used_backup {
+            return Err("Local qualification requires a valid primary config".into());
+        }
+        Ok((loaded.config, loaded.used_backup))
+    } else {
+        let config = AppConfig::default();
+        config.validate().map_err(ConfigStorageError::Validation)?;
+        Ok((config, false))
+    }
+}
+
 fn run(cli: &Cli, quit: Arc<AtomicBool>) -> AppResult<()> {
     assert!(!cli.check_crash_handler, "intentional diagnostic panic");
     debug!(target:"app",
@@ -159,18 +188,7 @@ fn run(cli: &Cli, quit: Arc<AtomicBool>) -> AppResult<()> {
         .config
         .clone()
         .unwrap_or_else(|| PathBuf::from("skmix.toml"));
-    let (config, used_backup) = if cli.config.is_some()
-        || session.exists()
-        || session.with_extension("toml.bak").exists()
-    {
-        let path = &session;
-        let loaded = load_with_fallback(path)?;
-        (loaded.config, loaded.used_backup)
-    } else {
-        let config = AppConfig::default();
-        config.validate().map_err(ConfigStorageError::Validation)?;
-        (config, false)
-    };
+    let (config, used_backup) = read_session(cli, &session)?;
     info!(target:"app",
         schema_version = config.schema_version,
         fps = config.project.fps.fps_num(),
@@ -184,12 +202,13 @@ fn run(cli: &Cli, quit: Arc<AtomicBool>) -> AppResult<()> {
     if !cli.headless && !cfg!(feature = "gui") {
         return Err("GUI feature unavailable. Build with --features gui or use --headless".into());
     }
-    if used_backup || !session.exists() {
+    if !cli.qualify_local && (used_backup || !session.exists()) {
         skmix_config::save_atomic(&session, &config)?;
     }
     let flag = quit.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Release))?;
     let launch = Launch {
+        qualify_local: cli.qualify_local,
         backend: if cli.cpu {
             mixer::BackendChoice::Cpu
         } else if cli.headless {
@@ -197,7 +216,7 @@ fn run(cli: &Cli, quit: Arc<AtomicBool>) -> AppResult<()> {
         } else {
             mixer::BackendChoice::Gpu
         },
-        session: Some(session),
+        session: (!cli.qualify_local).then_some(session),
         metrics: cli.metrics.clone(),
         seconds: cli.seconds,
         quit,

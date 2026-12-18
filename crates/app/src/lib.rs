@@ -6,6 +6,8 @@
 mod channels;
 mod controller;
 pub mod logging;
+#[cfg(all(windows, feature = "mem-diag"))]
+mod memory;
 mod monitor;
 mod program;
 #[cfg(feature = "lab")]

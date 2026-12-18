@@ -93,7 +93,7 @@ fn dimensions(ui: &mut Ui, width: &mut u32, height: &mut u32, fps: &mut u32) {
 
 pub(super) fn cpal(
     ui: &mut Ui,
-    label: &str,
+    label: &'static str,
     value: &mut Option<String>,
     options: &[String],
     none: &str,

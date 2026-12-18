@@ -14,6 +14,7 @@ use std::{
 };
 
 use crossbeam_channel::{bounded, Receiver};
+use parking_lot::Mutex;
 use skmix_core::MediaError;
 use socket2::{Domain, Socket, Type};
 
@@ -21,7 +22,13 @@ use crate::rtmp_completion::Tail;
 use crate::rtmp_trace::{Trace, Window};
 
 const LOCAL_BUFFER: usize = 64 * 1024;
-const SEND_BUFFER: usize = 2 * 1024 * 1024;
+// Keep congestion visible in the bounded application queue. Linux reports
+// twice the requested SO_SNDBUF (subject to the host's wmem_max limit).
+const SEND_BUFFER: usize = if cfg!(target_os = "linux") {
+    512 * 1024
+} else {
+    1024 * 1024
+};
 const DRAIN: Duration = Duration::from_millis(150);
 
 pub(crate) struct Endpoint<'a> {
@@ -109,11 +116,22 @@ pub(crate) struct Bridge {
     pub(crate) port: u16,
     control: Arc<AtomicBool>,
     done: Receiver<io::Result<()>>,
+    plain_close: Option<Arc<Mutex<bool>>>,
 }
 
 impl Bridge {
     pub(crate) fn abort(&self) {
         self.control.store(true, Ordering::Release);
+    }
+
+    /// Once the trailer is flushed, plain RTMP close only writes commands.
+    /// Synchronize with any in-flight feedback write before AVIO closes its
+    /// socket. Unread loopback replies can otherwise cause a reset on Windows.
+    /// TLS shutdown still needs the return path.
+    pub(crate) fn begin_close(&self) {
+        if let Some(close) = &self.plain_close {
+            *close.lock() = true;
+        }
     }
 
     /// Called only after AVIO has closed the local writer. Confirm that the
@@ -142,9 +160,11 @@ impl Bridge {
         let listener = TcpListener::from(socket);
         let port = listener.local_addr()?.port();
         let control = Arc::new(AtomicBool::new(false));
+        let closing = Arc::new(Mutex::new(false));
         let (tx, done) = bounded(1);
         let driver = Driver {
             control: control.clone(),
+            closing: closing.clone(),
             trace,
             video,
             audio,
@@ -184,6 +204,7 @@ impl Bridge {
             port,
             control,
             done,
+            plain_close: (!endpoint.tls).then_some(closing),
         })
     }
 }
@@ -198,6 +219,7 @@ impl Drop for Bridge {
 struct Driver {
     drain: Arc<AtomicBool>,
     control: Arc<AtomicBool>,
+    closing: Arc<Mutex<bool>>,
     trace: Trace,
     video: Arc<AtomicU32>,
     audio: u32,
@@ -263,6 +285,9 @@ impl Driver {
             match socket.connect_timeout(&address.into(), remaining) {
                 Ok(()) => {
                     let bytes = i64::try_from(socket.send_buffer_size()?).unwrap_or(i64::MAX);
+                    if !(524_288..=1_048_576).contains(&bytes) {
+                        tracing::warn!(sndbuf = bytes, "RTMP send buffer outside 512–1024 KiB");
+                    }
                     if self.control.load(Ordering::Acquire) {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
@@ -310,7 +335,12 @@ impl Driver {
         let mut feedback = Feedback::new();
         while !self.control.load(Ordering::Acquire) {
             let draining = self.drain.load(Ordering::Acquire);
-            feedback.poll(sink, source, draining)?;
+            {
+                let closing = self.closing.lock();
+                if !*closing {
+                    feedback.poll(sink, source, draining)?;
+                }
+            }
             if pending.is_empty() {
                 match source.read(&mut buffer) {
                     Ok(0) => {
@@ -318,7 +348,15 @@ impl Driver {
                         // preceding byte has reached the remote send buffer.
                         return sink.shutdown(Shutdown::Write);
                     }
-                    Ok(count) => pending = 0..count,
+                    Ok(count) => {
+                        // Check after reading: AVIO could start close between
+                        // the feedback poll and the first command arriving.
+                        pending = if *self.closing.lock() {
+                            0..collect_close(source, &mut buffer, count)?
+                        } else {
+                            0..count
+                        };
+                    }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(1));
                         continue;
@@ -362,6 +400,28 @@ impl Driver {
         }
         Err(io::ErrorKind::Interrupted.into())
     }
+}
+
+// FCUnpublish and deleteStream are separate native writes. If we immediately
+// forward the first, the server can close before receiving the second. Fill
+// just the current bounded send block up to local EOF. A large queued tail
+// still streams out block by block. Preserve both EOF and reset semantics.
+fn collect_close(mut local: &TcpStream, block: &mut [u8], mut used: usize) -> io::Result<usize> {
+    let start = Instant::now();
+    while used < block.len() {
+        match local.read(&mut block[used..]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if start.elapsed() >= DRAIN {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(used)
 }
 
 struct Feedback {
@@ -496,6 +556,7 @@ mod tests {
         let driver = Driver {
             drain: Arc::default(),
             control: Arc::default(),
+            closing: Arc::default(),
             trace: Trace::default(),
             video: Arc::new(AtomicU32::new(4000)),
             audio: 192,
@@ -512,6 +573,31 @@ mod tests {
         let client = driver.connect_with_source(Some(source)).unwrap();
         assert_eq!(client.local_addr().unwrap().ip(), source);
         assert_ne!(client.local_addr().unwrap().port(), 0);
+    }
+
+    #[test]
+    fn wan_send_buffer_is_bounded_after_connect() {
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let driver = Driver {
+            drain: Arc::default(),
+            control: Arc::default(),
+            closing: Arc::default(),
+            trace: Trace::default(),
+            video: Arc::new(AtomicU32::new(8000)),
+            audio: 192,
+            timeout: Duration::from_secs(2),
+            host: Ipv4Addr::LOCALHOST.to_string(),
+            port: server.local_addr().unwrap().port(),
+        };
+        let client = driver.connect_with_source(None).unwrap();
+        let actual = socket2::SockRef::from(&client).send_buffer_size().unwrap();
+        println!("SO_SNDBUF requested={SEND_BUFFER} actual={actual} bytes");
+        assert!(client.nodelay().unwrap());
+        assert!((524_288..=1_048_576).contains(&SEND_BUFFER));
+        assert!(actual <= 1_048_576);
+        // On Linux an unprivileged process cannot raise the host ceiling.
+        #[cfg(not(target_os = "linux"))]
+        assert!(actual >= 524_288);
     }
 
     #[test]
@@ -657,6 +743,52 @@ mod tests {
     }
 
     #[test]
+    fn closing_groups_commands_and_keeps_late_acks_off_the_local_socket() {
+        let (bridge, mut client, mut peer, drain) = loopback_pair();
+        drain.store(true, Ordering::Release);
+        // Final media can still depend on feedback, even after drain starts.
+        peer.write_all(b"ack").unwrap();
+        let mut ack = [0; 3];
+        client.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack, b"ack");
+
+        bridge.begin_close();
+        client.write_all(b"FCUnpublish").unwrap();
+        peer.write_all(b"late").unwrap();
+        thread::sleep(Duration::from_millis(10));
+        peer.set_nonblocking(true).unwrap();
+        client.set_nonblocking(true).unwrap();
+        for socket in [&peer, &client] {
+            let err = socket.peek(&mut [0]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        }
+        peer.set_nonblocking(false).unwrap();
+        client.set_nonblocking(false).unwrap();
+        client.write_all(b"deleteStream").unwrap();
+        drop(client);
+        let mut tail = Vec::new();
+        peer.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, b"FCUnpublishdeleteStream");
+        peer.shutdown(Shutdown::Write).unwrap();
+        bridge.finish().unwrap();
+    }
+
+    #[test]
+    fn closing_preserves_a_tail_larger_than_one_relay_block() {
+        let (bridge, mut client, mut peer, drain) = loopback_pair();
+        drain.store(true, Ordering::Release);
+        bridge.begin_close();
+        let data = vec![0x51; 3 * 16 * 1024 + 19];
+        client.write_all(&data).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut tail = Vec::new();
+        peer.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, data);
+        peer.shutdown(Shutdown::Write).unwrap();
+        bridge.finish().unwrap();
+    }
+
+    #[test]
     fn remote_fin_still_allows_the_complete_trailer() {
         let (bridge, mut client, mut peer, drain) = loopback_pair();
         peer.shutdown(Shutdown::Write).unwrap();
@@ -702,6 +834,7 @@ mod tests {
                     port: 0,
                     control: Arc::default(),
                     done,
+                    plain_close: None,
                 },
                 send,
             )

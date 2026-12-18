@@ -1,6 +1,9 @@
 //! One muxer and one interrupt deadline per output. The owner is thread-local.
+mod avc;
 mod io;
 mod packet;
+#[cfg(test)]
+mod tests;
 
 use std::{
     ffi::{c_void, CStr, CString},
@@ -119,15 +122,25 @@ impl Format {
         let mut options = Options::new();
         match self {
             Self::Flv => options.set(c"flvflags", c"no_duration_filesize")?,
-            Self::Mkv => options.set(c"cluster_time_limit", c"1000")?,
+            Self::Mkv => {
+                // Allow a 1 s GOP plus AAC alignment and reordered PTS.
+                // Closing just before its IDR can leave a tiny (<4 KiB)
+                // cluster that FFmpeg will not flush on that keyframe.
+                options.set(c"cluster_time_limit", c"1100")?;
+                options.set(c"cluster_size_limit", c"4194304")?;
+            }
             Self::Mp4 => {
                 // Edit lists need the first DTS and PTS of *both* streams.
                 // Otherwise AAC starts at zero while video retains its CTS
-                // offset when B-frames are present.
+                // offset when B-frames are present. Skip the optional global
+                // mfra index so the muxer need not retain per-fragment data.
                 options.set(
                     c"movflags",
-                    c"+frag_keyframe+empty_moov+delay_moov+default_base_moof",
+                    c"+frag_keyframe+empty_moov+delay_moov+default_base_moof+skip_trailer",
                 )?;
+                // Even if the source misses an IDR, finish the fragment
+                // after the longest configured GOP (10 s) plus one second.
+                options.set(c"frag_duration", c"11000000")?;
                 options.set(c"use_editlist", c"1")?;
             }
             #[cfg(feature = "srt")]
@@ -162,7 +175,7 @@ fn extradata(params: &mut av::AVCodecParameters, data: &[u8]) -> Result<(), Medi
 fn configure(
     ctx: *mut av::AVFormatContext,
     codec: &CodecConfig,
-    video: bool,
+    video_header: Option<&[u8]>,
 ) -> Result<(), MediaError> {
     // SAFETY: Context is exclusively owned by the worker. New streams and
     // their codec parameters remain owned by ctx, including on early return.
@@ -172,7 +185,7 @@ fn configure(
     // it until this function completes and both borrows have ended.
     let params = unsafe { stream.codecpar.as_mut() }.ok_or(MediaError::PoolExhausted)?;
     stream.time_base = CLOCK;
-    if video {
+    if let Some(header) = video_header {
         stream.avg_frame_rate = av::AVRational {
             num: i32::try_from(codec.fps.fps_num()).unwrap_or(60),
             den: 1,
@@ -188,7 +201,7 @@ fn configure(
         params.color_primaries = av::AVColorPrimaries::AVCOL_PRI_BT709;
         params.color_trc = av::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
         params.bit_rate = i64::from(codec.video_kbps) * 1000;
-        extradata(params, &codec.video_extradata)
+        extradata(params, header)
     } else {
         params.codec_type = av::AVMediaType::AVMEDIA_TYPE_AUDIO;
         params.codec_id = av::AVCodecID::AV_CODEC_ID_AAC;
@@ -206,9 +219,12 @@ pub(crate) struct Muxer {
     ctx: *mut av::AVFormatContext,
     packet: *mut av::AVPacket,
     buffers: PacketPools,
+    packet_fallbacks: u64,
+    largest_fallback: usize,
     deadline: Arc<Deadline>,
     custom: Option<Avio>,
     bridge: Option<Bridge>,
+    video: avc::Video,
     active: bool,
     pub(crate) write_us: Option<u64>,
 }
@@ -247,9 +263,12 @@ impl Muxer {
             ctx,
             packet,
             buffers: PacketPools::new(),
+            packet_fallbacks: 0,
+            largest_fallback: 0,
             deadline,
             custom: None,
             bridge: None,
+            video: avc::Video::new(format, &codec.video_extradata),
             active: false,
             write_us: None,
         };
@@ -267,8 +286,8 @@ impl Muxer {
             (*ctx).max_interleave_delta = 250_000;
             (*ctx).max_delay = 0;
         }
-        configure(ctx, codec, true)?;
-        configure(ctx, codec, false)?;
+        configure(ctx, codec, Some(mux.video.initial(&codec.video_extradata)))?;
+        configure(ctx, codec, None)?;
         Ok(mux)
     }
 
@@ -320,6 +339,11 @@ impl Muxer {
                     .ok_or_else(|| MediaError::InvalidConfig("invalid RTMPS CA path".into()))?;
                 options.set(c"ca_file", &path)?;
             }
+        } else {
+            // Consume pending server acknowledgements on each complete tag.
+            // Closing with unread loopback data can reset the final sends on
+            // Windows, even after the last successful avio_flush.
+            options.set(c"rtmp_flush_interval", c"1")?;
         }
         options.set(c"tcp_nodelay", c"1")?;
         options.set(c"protocol_whitelist", c"rtmp,rtmps,tcp,tls")?;
@@ -393,11 +417,7 @@ impl Muxer {
 
     pub(crate) fn write(&mut self, packet: &EncodedPacket, origin: i64) -> Result<(), MediaError> {
         self.write_us = None;
-        let size = i32::try_from(packet.data.len()).map_err(|_| MediaError::SizeOverflow)?;
-        if size >= i32::MAX - av::AV_INPUT_BUFFER_PADDING_SIZE {
-            return Err(MediaError::SizeOverflow);
-        }
-        if size <= 0 || packet.pts < packet.dts || packet.duration_90k < 0 {
+        if packet.data.is_empty() || packet.pts < packet.dts || packet.duration_90k < 0 {
             return Err(MediaError::UnsupportedFormat);
         }
         let pts = packet
@@ -411,6 +431,12 @@ impl Muxer {
             .checked_sub(origin)
             .ok_or(MediaError::SizeOverflow)?;
         let index = usize::from(packet.kind == StreamKind::AudioAac);
+        let (framing, header) = self.video.prepare(packet)?;
+        let len = framing.size(&packet.data)?;
+        let size = i32::try_from(len).map_err(|_| MediaError::SizeOverflow)?;
+        if size >= i32::MAX - av::AV_INPUT_BUFFER_PADDING_SIZE {
+            return Err(MediaError::SizeOverflow);
+        }
         self.deadline.arm();
         // SAFETY: Both streams exist. A successful pool checkout transfers
         // one reference to the empty packet. Both allocation paths provide
@@ -419,8 +445,10 @@ impl Muxer {
         // packet. The interleaver consumes the reference on success or error.
         unsafe {
             av::av_packet_unref(self.packet);
-            let buf = self.buffers.take(packet.data.len());
+            let buf = self.buffers.take(len);
             if buf.is_null() {
+                self.packet_fallbacks = self.packet_fallbacks.saturating_add(1);
+                self.largest_fallback = self.largest_fallback.max(len);
                 check(av::av_new_packet(self.packet, size))?;
             } else {
                 (*self.packet).buf = buf;
@@ -428,14 +456,30 @@ impl Muxer {
                 (*self.packet).size = size;
             }
             let out = &mut *self.packet;
-            ptr::copy_nonoverlapping(packet.data.as_ptr(), out.data, packet.data.len());
-            ptr::write_bytes(out.data.add(packet.data.len()), 0, PADDING);
+            // Each part is a slice of the shared Rust packet or an on-stack
+            // prefix, disjoint from the exclusively owned native output.
+            let mut offset = 0_usize;
+            framing.parts(&packet.data, |part| {
+                if part.len() > len - offset {
+                    return Err(MediaError::SizeOverflow);
+                }
+                ptr::copy_nonoverlapping(part.as_ptr(), out.data.add(offset), part.len());
+                offset += part.len();
+                Ok(())
+            })?;
+            if offset != len {
+                return Err(MediaError::UnsupportedFormat);
+            }
+            ptr::write_bytes(out.data.add(len), 0, PADDING);
             out.stream_index = i32::from(index != 0);
             out.pts = pts;
             out.dts = dts;
             out.duration = packet.duration_90k;
             if packet.is_keyframe || index == 1 {
                 out.flags |= av::AV_PKT_FLAG_KEY;
+            }
+            if let Some(header) = header {
+                packet::set_header(out, header)?;
             }
             let base = (**(*self.ctx).streams.add(index)).time_base;
             av::av_packet_rescale_ts(self.packet, CLOCK, base);
@@ -466,6 +510,9 @@ impl Muxer {
         // the interleaver before closing the AVIO context.
         let written = check(unsafe { av::av_write_trailer(self.ctx) }).and_then(|()| self.flush());
         if let Some(bridge) = self.bridge.take() {
+            if written.is_ok() {
+                bridge.begin_close();
+            }
             // SAFETY: RTMP uses protocol AVIO. Close exactly once after the
             // trailer, nulling pb before Drop and signalling EOF to the relay.
             let closed = check(unsafe { av::avio_closep(&raw mut (*self.ctx).pb) });
@@ -489,6 +536,11 @@ impl Drop for Muxer {
             }
         }
         let _ = self.finish();
+        tracing::info!(
+            fallbacks = self.packet_fallbacks,
+            max_bytes = self.largest_fallback,
+            "Mux packet pool"
+        );
         // SAFETY: Only protocol AVIO is owned by avio_closep. The custom
         // guard and interrupt state outlive the format context. Packet and
         // all stream data have one owner and are released on every path.

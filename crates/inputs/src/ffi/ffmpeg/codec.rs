@@ -8,6 +8,21 @@ use skmix_core::MediaError;
 
 use super::{av, check, Frame, Packet, Time};
 
+#[cfg(windows)]
+mod frames;
+
+#[cfg(windows)]
+extern "C" fn select_loop_format(
+    ctx: *mut av::AVCodecContext,
+    formats: *const av::AVPixelFormat,
+) -> av::AVPixelFormat {
+    let choice = select_format(ctx, formats);
+    // SAFETY: installed only on a live Windows MP4 codec retaining a
+    // frames::Cache. Allocate only when D3D11 occurs in the offer list.
+    unsafe { frames::select(ctx, choice == GPU.1) };
+    choice
+}
+
 type Pix = av::AVPixelFormat;
 type Device = av::AVHWDeviceType;
 
@@ -138,12 +153,16 @@ pub(super) struct Codec {
     pub matrix: av::AVColorSpace,
     pub range: av::AVColorRange,
     pub gpu: bool,
+    // Drop the array after avcodec_free_context has joined every worker.
+    #[cfg(windows)]
+    loop_frames: Option<std::sync::Arc<frames::Cache>>,
 }
 
 impl Codec {
     pub(super) fn open(
         stream: &av::AVStream,
         device: Option<&mut DecodeDevice>,
+        is_mp4: bool,
     ) -> Result<Self, MediaError> {
         // SAFETY: The stream borrows the live probed demuxer. FFmpeg owns and
         // initializes its codec parameters until the next demuxer mutation.
@@ -171,6 +190,8 @@ impl Codec {
         if ctx.is_null() {
             return Err(MediaError::Fatal("could not allocate decoder".into()));
         }
+        #[cfg(not(windows))]
+        let _ = is_mp4;
         let codec = Self {
             ctx,
             index: stream.index,
@@ -182,11 +203,14 @@ impl Codec {
             matrix: parameters.color_space,
             range: parameters.color_range,
             gpu: device.is_some(),
+            #[cfg(windows)]
+            loop_frames: (is_mp4 && device.is_some()).then(std::sync::Arc::default),
         };
         // SAFETY: New context, live parameters. The copy owns all extradata.
         // The channel retains the original device. Its live reference is
         // cloned for ctx, which frees the clone even if open fails. Only
-        // native decoder workers call the stateless format selector.
+        // native decoder workers call the selector. The optional loop cache
+        // is stable and retained through codec teardown.
         let result = unsafe {
             check(
                 av::avcodec_parameters_to_context(ctx, parameters),
@@ -202,6 +226,13 @@ impl Codec {
                     return Err(MediaError::DeviceUnavailable);
                 }
                 (*ctx).get_format = Some(select_format);
+                #[cfg(windows)]
+                if let Some(cache) = &codec.loop_frames {
+                    if (*ctx).opaque.is_null() {
+                        (*ctx).opaque = std::sync::Arc::as_ptr(cache).cast_mut().cast();
+                        (*ctx).get_format = Some(select_loop_format);
+                    }
+                }
             }
             av::avcodec_open2(ctx, decoder, ptr::null_mut())
         };

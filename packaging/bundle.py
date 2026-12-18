@@ -137,6 +137,10 @@ def rust_licenses(stage, features):
 
 def media(stage, env):
     ext = ".exe" if WINDOWS else ""
+    expected = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    actual = run(stage / ("skmix" + ext), "--version", env=env).strip()
+    require(actual == f"skmix {expected}", "Refusing a diagnostic or mismatched SKMIX build")
+    print(f"Verified release binary: {actual}")
     ffmpeg = stage / ("ffmpeg" + ext)
     ffprobe = stage / ("ffprobe" + ext)
     build = run(ffmpeg, "-version", env=env)
@@ -370,6 +374,7 @@ def main():
         parser.add_argument("--crt", type=Path, required=True)
         parser.add_argument("--wix", type=Path)
     args = parser.parse_args()
+    require("mem-diag" not in args.features, "The memory profiler cannot be packaged")
     args.binary = args.binary.resolve(strict=True)
     destination = args.destination.resolve()
     destination.mkdir(parents=True, exist_ok=True)

@@ -1,5 +1,5 @@
 use super::{av, vaapi, Codec};
-use crate::options::{negotiate, Candidate, ORDER};
+use crate::options::{negotiate, Candidate, Usage, ORDER};
 use skmix_config::{AppConfig, RateControl, VideoBackend, VideoEncodeProfile};
 use skmix_core::{
     ColorMatrix, ColorRange, EncodedPacket, FrameRate, MediaError, PixelFormat, StreamKind,
@@ -48,8 +48,11 @@ fn rates(ctx: &mut av::AVCodecContext, p: &VideoEncodeProfile) -> Result<(), Med
 }
 
 impl RawVideo {
-    pub fn new(p: &VideoEncodeProfile, fps: FrameRate) -> Result<Self, MediaError> {
-        negotiate(p, fps, |candidate| Self::open(candidate, fps))
+    pub fn new(p: &VideoEncodeProfile, fps: FrameRate, usage: Usage) -> Result<Self, MediaError> {
+        negotiate(p, fps, |mut candidate| {
+            candidate.set_usage(usage, fps);
+            Self::open(candidate, fps)
+        })
     }
 
     pub fn open(mut candidate: Candidate, fps: FrameRate) -> Result<Self, MediaError> {
@@ -87,7 +90,9 @@ impl RawVideo {
         ctx.color_range = av::AVColorRange::AVCOL_RANGE_MPEG;
         ctx.gop_size =
             i32::try_from(p.keyint_sec).map_err(|_| MediaError::UnsupportedFormat)? * frequency;
-
+        ctx.flags |= i32::from_ne_bytes(av::AV_CODEC_FLAG_CLOSED_GOP.to_ne_bytes());
+        let level = if frequency > 30 { 42 } else { 40 };
+        ctx.level = level;
         ctx.max_b_frames = i32::from(p.bframes);
         rates(ctx, p)?;
         if p.backend == VideoBackend::Vaapi {
@@ -101,10 +106,13 @@ impl RawVideo {
         frame.color_trc = av::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
         frame.colorspace = av::AVColorSpace::AVCOL_SPC_BT709;
         frame.color_range = av::AVColorRange::AVCOL_RANGE_MPEG;
-        let mut padding_unsupported = false;
+        // Some wrappers read only their private level option.
+        candidate.options.retain(|(k, _)| *k != "level");
+        candidate.options.push(("level", level.to_string()));
+        let mut unavailable = Vec::new();
         for (k, v) in &candidate.options {
             if !codec.set(k, v)? {
-                padding_unsupported = true;
+                unavailable.push(*k);
             }
         }
         codec.open()?;
@@ -114,12 +122,17 @@ impl RawVideo {
             codec.header = header;
             codec.vui = Some(filter);
         }
-        if !(codec.header.starts_with(&[0, 0, 0, 1]) || codec.header.starts_with(&[0, 0, 1])) {
+        if candidate.usage != Usage::TransportStream && p.backend != VideoBackend::X264 {
+            let mut clean = crate::annex_b::Cleaner::default();
+            codec.header = clean.clean(&codec.header)?.to_vec();
+            codec.clean = Some(clean);
+        }
+        if crate::avc_parameter_sets(&codec.header).is_none() {
             return Err(MediaError::UnsupportedFormat);
         }
-        if padding_unsupported {
-            candidate.options.retain(|(k, _)| *k != "cbr_padding");
-            candidate.drop_label("cbr_padding");
+        for key in unavailable {
+            candidate.options.retain(|(k, _)| *k != key);
+            candidate.drop_label(key);
         }
         let low_qsv = candidate.profile.backend == VideoBackend::Qsv
             && candidate.profile.bframes == 0
@@ -176,6 +189,14 @@ impl RawVideo {
 
     pub fn rejected_input(&self) -> bool {
         self.codec.rejected_input
+    }
+
+    pub fn arm_watchdog(&mut self, pts: i64, target: u32) {
+        self.codec.watchdog.arm(pts, target);
+    }
+
+    pub fn take_stalled(&mut self) -> bool {
+        self.codec.watchdog.take_stalled()
     }
 
     /// # Errors
@@ -343,7 +364,7 @@ fn discover() -> Vec<VideoBackend> {
         .copied()
         .filter(|&backend| {
             profile.backend = backend;
-            RawVideo::new(&profile, FrameRate::Fps60)
+            RawVideo::new(&profile, FrameRate::Fps60, Usage::Shared)
                 .and_then(|mut video| video.probe())
                 .unwrap_or(false)
         })

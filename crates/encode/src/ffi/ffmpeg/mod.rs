@@ -9,8 +9,8 @@ use std::{
 
 mod audio;
 mod live;
+mod nvenc;
 mod rate;
-mod remote;
 mod storage;
 mod vaapi;
 mod video;
@@ -28,10 +28,14 @@ struct Codec {
     packet: *mut av::AVPacket,
     header: Vec<u8>,
     storage: storage::Payloads,
+    clean: Option<crate::annex_b::Cleaner>,
+    watchdog: rate::Watchdog,
     output: StreamKind,
     sequence: u64,
     flushed: bool,
     rejected_input: bool,
+    // Rust drops fields after Codec::drop has closed and joined the encoder.
+    nvenc: Option<std::sync::Arc<nvenc::Buffers>>,
     upload: Option<vaapi::Upload>,
     #[cfg(windows)]
     vui: Option<vui::Vui>,
@@ -73,7 +77,7 @@ impl Codec {
         }
         // SAFETY: Codec descriptor is static and checked. Store all returned
         // handles immediately so partial allocation follows the same Drop.
-        let result = unsafe {
+        let mut result = unsafe {
             Self {
                 descriptor: codec,
                 ctx: av::avcodec_alloc_context3(codec),
@@ -81,10 +85,13 @@ impl Codec {
                 packet: av::av_packet_alloc(),
                 header: Vec::new(),
                 storage: storage::Payloads::default(),
+                clean: None,
+                watchdog: rate::Watchdog::default(),
                 output,
                 sequence: 0,
                 flushed: false,
                 rejected_input: false,
+                nvenc: None,
                 upload: None,
                 #[cfg(windows)]
                 vui: None,
@@ -92,6 +99,9 @@ impl Codec {
         };
         if result.ctx.is_null() || result.frame.is_null() || result.packet.is_null() {
             return Err(MediaError::Fatal("FFmpeg allocation failed".into()));
+        }
+        if name == c"h264_nvenc" {
+            nvenc::Buffers::install(&mut result);
         }
         Ok(result)
     }
@@ -119,10 +129,14 @@ impl Codec {
                 av::AV_OPT_SEARCH_CHILDREN,
             )
         };
-        // Older FFmpeg builds have CBR but no NVENC filler-data switch.
-        // Retain every other requested option instead of downgrading the preset.
-        if rc == av::AVERROR_OPTION_NOT_FOUND && key == "cbr_padding" {
-            tracing::warn!("NVENC CBR padding unavailable in this FFmpeg build");
+        // Keep the remaining options on builds predating these switches.
+        if rc == av::AVERROR_OPTION_NOT_FOUND
+            && matches!(key, "cbr_padding" | "pa_scene_change_detection_enable")
+        {
+            tracing::warn!(
+                key,
+                "optional encoder switch unavailable in this FFmpeg build"
+            );
             return Ok(false);
         }
         if rc < 0 {
@@ -137,7 +151,7 @@ impl Codec {
         self.context().flags |= i32::try_from(av::AV_CODEC_FLAG_GLOBAL_HEADER)
             .map_err(|_| MediaError::UnsupportedFormat)?;
         // SAFETY: Context matches this encoder. Options have been set before
-        // first open. No dictionary or retained Rust pointer is supplied.
+        // first open. Any callback state in opaque stays alive through close.
         let rc = unsafe { av::avcodec_open2(self.ctx, self.descriptor, ptr::null_mut()) };
         check(rc, "opening encoder")?;
         let ctx = self.context();
@@ -196,7 +210,7 @@ impl Codec {
             // SAFETY: Packet was allocated by av_packet_alloc. Receive
             // unreferences the previous packet and writes into this handle.
             let rc = unsafe { av::avcodec_receive_packet(self.ctx, self.packet) };
-            if rc == av::AVERROR_EOF || rc == av::AVERROR(libc::EAGAIN) {
+            if rc == av::AVERROR_EOF || (!flush && rc == av::AVERROR(libc::EAGAIN)) {
                 break;
             }
             check(rc, "receiving packet")?;
@@ -218,6 +232,14 @@ impl Codec {
             // SAFETY: FFmpeg reports a positive i32 payload length and a
             // non-null pointer. Copy once for all Arc fan-out consumers.
             let payload = unsafe { std::slice::from_raw_parts(pkt.data, size) };
+            let payload = if let Some(clean) = &mut self.clean {
+                clean.clean(payload)?
+            } else {
+                payload
+            };
+            if payload.is_empty() {
+                return Err(MediaError::UnsupportedFormat);
+            }
             let bytes = self.storage.copy(payload);
             let time = |value: i64| {
                 let delta = if self.output == StreamKind::AudioAac {
@@ -233,6 +255,9 @@ impl Codec {
             };
             let pts = time(pkt.pts)?;
             let dts = time(pkt.dts)?;
+            // Measure actual driver output before removing hardware filler
+            // or adding TS padding. Static pictures must not mimic stuck VBV.
+            self.watchdog.observe(dts.0, multiplier, size);
             let key = self.output == StreamKind::VideoH264
                 && (pkt.flags & av::AV_PKT_FLAG_KEY) != 0
                 && video::has_idr(&bytes);

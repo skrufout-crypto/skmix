@@ -65,6 +65,16 @@ fn delta(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 impl Csv {
+    #[cfg(all(feature = "mem-diag", windows))]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.line.capacity()
+    }
+
+    #[cfg(all(feature = "mem-diag", windows))]
+    pub(crate) fn process_sample(&self) -> Sample {
+        self.os.process_sample()
+    }
+
     #[allow(clippy::cast_precision_loss)]
     pub fn write(&mut self, out: &mut impl Write, row: &Value) -> io::Result<()> {
         let kind = row["kind"].as_str().unwrap_or_default();
@@ -85,6 +95,12 @@ impl Csv {
         let ticks = num(&row["ticks"]);
         let sample = self.os.sample();
         if kind == "init" {
+            tracing::info!(
+                private_bytes = sample.private_bytes,
+                rss_bytes = sample.rss,
+                handles = sample.handles,
+                "Initial process memory"
+            );
             writeln!(out, "{COLUMNS}")?;
             self.last_cost = writers();
             self.last = Some((now, ticks, sample));

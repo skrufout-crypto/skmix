@@ -1,9 +1,30 @@
 #![forbid(unsafe_code)]
 use serde_json::json;
 use skmix_config::{
-    AppConfig, EncodeConfig, FrameRate, LatencyPreset, RateControl, RecordingMode, StreamFpsMode,
-    VideoBackend,
+    AppConfig, DitherMode, EncodeConfig, FrameRate, LatencyPreset, RateControl, RecordingMode,
+    StreamFpsMode, VideoBackend,
 };
+
+#[test]
+fn v1_dither_defaults_and_explicit_settings_survive_edits() {
+    let default = AppConfig::default();
+    let old = toml::to_string(&default).unwrap();
+    assert!(!old.contains("_dither"));
+    let mut cfg = toml::from_str::<AppConfig>(&old).unwrap();
+    assert_eq!(cfg, default);
+    assert_eq!(cfg.schema_version, 1);
+    assert_eq!(cfg.encode.stream_dither, DitherMode::Off);
+    assert_eq!(cfg.encode.record_dither, DitherMode::StaticOrdered);
+    cfg.encode.stream_dither = DitherMode::StaticOrdered;
+    cfg.encode.record_dither = DitherMode::Off;
+    cfg.encode.apply_sports_detail();
+    cfg.encode.stream.set_bitrate_kbps(12_000).unwrap();
+    assert_eq!(cfg.encode.stream_dither, DitherMode::StaticOrdered);
+    assert_eq!(cfg.encode.record_dither, DitherMode::Off);
+    let wire = toml::to_string(&cfg).unwrap();
+    assert_eq!(cfg, toml::from_str(&wire).unwrap());
+    assert!(toml::from_str::<AppConfig>(&wire.replace("StaticOrdered", "Animated")).is_err());
+}
 
 #[test]
 fn profiles_inherit_only_omitted_latency_settings() {

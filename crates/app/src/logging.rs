@@ -8,15 +8,28 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(all(windows, feature = "mem-diag"))]
+pub(crate) static RETAINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct Line(Vec<u8>);
+#[cfg(all(windows, feature = "mem-diag"))]
+impl Drop for Line {
+    fn drop(&mut self) {
+        RETAINED.fetch_sub(self.0.capacity(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
 enum Item {
-    Line(Vec<u8>),
+    Line(Line),
     Finish,
 }
 #[derive(Clone)]
 pub struct Writer(Sender<Item>);
 impl Write for Writer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let _ = self.0.try_send(Item::Line(bytes.to_vec()));
+        let line = Line(bytes.to_vec());
+        #[cfg(all(windows, feature = "mem-diag"))]
+        RETAINED.fetch_add(line.0.capacity(), std::sync::atomic::Ordering::Relaxed);
+        let _ = self.0.try_send(Item::Line(line));
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -102,8 +115,8 @@ pub fn daily(path: &Path) -> io::Result<(Writer, WorkerGuard)> {
                         day = now;
                     }
                 }
-                let _ = log.write_all(&bytes);
-                let _ = io::stdout().write_all(&bytes);
+                let _ = log.write_all(&bytes.0);
+                let _ = io::stdout().write_all(&bytes.0);
                 crate::resources::journal_sample();
             }
         })?;

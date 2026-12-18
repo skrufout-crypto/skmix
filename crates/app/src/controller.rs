@@ -22,6 +22,7 @@ use std::{
 
 #[cfg(feature = "ffmpeg")]
 mod bitrate;
+mod qualification;
 
 const SDI_LOCKED: &str = "Сначала остановите выход SDI, затем измените его настройки.";
 const ROLLBACK_FAILED: &str =
@@ -33,6 +34,8 @@ mod tests;
 
 /// No credentials, frame payloads or native handles are logged.
 pub struct Launch {
+    /// Explicit local validation run. Never inferred from a loaded profile.
+    pub qualify_local: bool,
     pub backend: mixer::BackendChoice,
     pub session: Option<PathBuf>,
     pub metrics: Option<PathBuf>,
@@ -43,6 +46,7 @@ pub struct Launch {
 impl Default for Launch {
     fn default() -> Self {
         Self {
+            qualify_local: false,
             backend: mixer::BackendChoice::Auto,
             session: None,
             metrics: None,
@@ -203,6 +207,7 @@ struct Session {
     cfg: AppConfig,
     launched: skmix_config::ProjectConfig,
     stream_mode: skmix_config::StreamFpsMode,
+    dither: [skmix_config::DitherMode; 2],
     options: Launch,
     save_at: Option<Instant>,
     monitor: Monitor,
@@ -218,6 +223,9 @@ impl Session {
         cfg: AppConfig,
         options: Launch,
     ) -> Result<(Self, Port, Receiver<Request>), MediaError> {
+        if options.qualify_local {
+            qualification::validate(&cfg, &options)?;
+        }
         if !options.graphical && cfg.outputs.hdmi.enabled {
             return Err(MediaError::InvalidConfig(
                 "HDMI requires a window session".into(),
@@ -227,7 +235,7 @@ impl Session {
         if OutputId::ALL.iter().any(|id| cfg.outputs.enabled(*id)) {
             return Err(MediaError::UnsupportedFormat);
         }
-        let monitor = Monitor::open(options.metrics.as_deref())?;
+        let monitor = Monitor::open(&options)?;
         let (mut channels, receivers) = Channels::open(&cfg)?;
         #[cfg(feature = "ffmpeg")]
         let (mut broadcast, sink) = outputs::live::Broadcast::new(&cfg)?;
@@ -277,6 +285,8 @@ impl Session {
             #[cfg(feature = "gui")]
             devices: None,
         }));
+        #[cfg(all(windows, feature = "mem-diag", feature = "gui"))]
+        monitor.attach(&program.views);
         let (actions, requests) = bounded(128);
         let port = Port {
             state: state.clone(),
@@ -297,6 +307,7 @@ impl Session {
                 channels,
                 launched: cfg.project.clone(),
                 stream_mode: cfg.encode.stream_fps_mode,
+                dither: [cfg.encode.stream_dither, cfg.encode.record_dither],
                 cfg,
                 options,
                 save_at: None,
@@ -314,6 +325,10 @@ impl Session {
     fn run(&mut self, rx: &Receiver<Request>) -> Result<Shutdown, MediaError> {
         let fps = u64::from(self.launched.fps.fps_num());
         let target = self.options.seconds.map(|s| s.saturating_mul(fps));
+        let mut exercise = self
+            .options
+            .qualify_local
+            .then(|| qualification::Plan::new(fps, self.options.seconds.unwrap_or_default()));
         let mut execution = skmix_platform::Execution::default();
         let startup = Instant::now();
         let mut started = false;
@@ -347,6 +362,14 @@ impl Session {
                 started = self.program.start_clock();
             }
             let ticks = self.publish(false);
+            if let Some(plan) = &mut exercise {
+                if let Some(action) = plan.next(ticks) {
+                    #[cfg(all(windows, feature = "mem-diag"))]
+                    self.monitor.command(ticks, &action);
+                    tracing::info!(ticks, ?action, "Local qualification");
+                    self.accept(Request::Control(action));
+                }
+            }
             #[cfg(feature = "lab")]
             if let Some((_, rate, record)) = steps.next_if(|(at, _, _)| ticks >= at * fps) {
                 self.accept(Request::Control(ControlCommand::SetStreamBitrateKbps(rate)));
@@ -374,6 +397,10 @@ impl Session {
                 self.persist();
             }
         }
+        self.shutdown(rx)
+    }
+
+    fn shutdown(&mut self, rx: &Receiver<Request>) -> Result<Shutdown, MediaError> {
         // Drain commands issued immediately before closing the main window.
         self.options.quit.store(true, Ordering::Release);
         for req in rx.try_iter() {
@@ -545,6 +572,18 @@ impl Session {
     }
 
     fn handle(&mut self, request: Request) -> Result<bool, MediaError> {
+        if self.options.qualify_local
+            && matches!(
+                request,
+                Request::ApplyInput(..)
+                    | Request::Apply(_)
+                    | Request::Control(ControlCommand::StartOutput(_))
+            )
+        {
+            return Err(MediaError::InvalidConfig(
+                "Local qualification locks input and output routes".into(),
+            ));
+        }
         match request {
             #[cfg(feature = "lab")]
             Request::RestartSrt => {
@@ -661,6 +700,7 @@ impl Session {
         // The mixer and encoders must agree on the same pair phase throughout
         // this session, including output restarts after a saved profile edit.
         live.encode.stream_fps_mode = self.stream_mode;
+        [live.encode.stream_dither, live.encode.record_dither] = self.dither;
         self.broadcast.configure(&live)
     }
 
@@ -725,9 +765,10 @@ impl Session {
         self.state.lock().notice = Some(
             if self.launched != next.project
                 || self.stream_mode != next.encode.stream_fps_mode
+                || self.dither != [next.encode.stream_dither, next.encode.record_dither]
                 || next.audio.external_device_name != old.audio.external_device_name
             {
-                "Проект, частота эфира и устройство ввода изменятся после перезапуска"
+                "Проект, частота эфира, дизеринг и устройство ввода изменятся после перезапуска"
             } else {
                 "Настройки применены"
             },

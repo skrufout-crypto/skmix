@@ -308,7 +308,7 @@ impl Console {
     }
 }
 
-fn field(ui: &mut Ui, name: &str, content: impl FnOnce(&mut Ui)) {
+fn field(ui: &mut Ui, name: &'static str, content: impl FnOnce(&mut Ui)) {
     ui.push_id(name, |ui| {
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
@@ -323,7 +323,12 @@ fn field(ui: &mut Ui, name: &str, content: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn select<T: Copy + PartialEq>(ui: &mut Ui, key: &str, value: &mut T, choices: &[(T, &str)]) {
+fn select<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    key: &'static str,
+    value: &mut T,
+    choices: &[(T, &str)],
+) {
     let title = choices
         .iter()
         .find(|(k, _)| k == value)
@@ -341,7 +346,7 @@ fn text_input(ui: &mut Ui, value: &mut String, width: f32) {
     ui.add(egui::TextEdit::singleline(value).desired_width(width));
 }
 
-fn path(ui: &mut Ui, name: &str, buffer: &mut std::path::PathBuf) {
+fn path(ui: &mut Ui, name: &'static str, buffer: &mut std::path::PathBuf) {
     field(ui, name, |ui| {
         let mut value = buffer.to_string_lossy().into_owned();
         if ui

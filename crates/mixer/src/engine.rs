@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use skmix_config::{ProjectConfig, StreamFpsMode};
+use skmix_config::{DitherMode, EncodeConfig, ProjectConfig, StreamFpsMode};
 use skmix_core::{
     ChannelId, ClockTick, ColorMatrix, ColorRange, FramePool, FrameRate, InputMetrics,
     InputReceiver, InputStatus, MediaError, MixerMetrics, PixelFormat, Pts90k, TelemetrySnapshot,
@@ -234,13 +234,33 @@ impl MixerEngine {
         })
     }
 
-    /// Configure the stream branch before the first tick. Native and decimate
-    /// share Program NV12. The encoder selects the even ticks for decimation.
+    /// Configure stream timing while retaining the legacy ordered quantizer
+    /// on both lanes. The application uses [`Self::with_encode`] instead.
     ///
     /// # Errors
     /// Rejects an invalid project rate, changes after startup, or unavailable
     /// GPU blending. Never silently substitute decimation for blending.
-    pub fn with_stream_fps_mode(mut self, mode: StreamFpsMode) -> Result<Self, MediaError> {
+    pub fn with_stream_fps_mode(self, mode: StreamFpsMode) -> Result<Self, MediaError> {
+        self.configure_video(mode, [DitherMode::StaticOrdered; 2])
+    }
+
+    /// Apply cadence and both GPU quantizers before the first submission.
+    /// The CPU fallback keeps its existing color conversion.
+    ///
+    /// # Errors
+    /// Rejects invalid timing, changes after startup or unavailable GPU blending.
+    pub fn with_encode(self, config: &EncodeConfig) -> Result<Self, MediaError> {
+        self.configure_video(
+            config.stream_fps_mode,
+            [config.stream_dither, config.record_dither],
+        )
+    }
+
+    fn configure_video(
+        mut self,
+        mode: StreamFpsMode,
+        dither: [DitherMode; 2],
+    ) -> Result<Self, MediaError> {
         if self.last_job.is_some() || self.pending != 0 {
             return Err(MediaError::InvalidConfig(
                 "configure stream cadence before rendering".into(),
@@ -258,9 +278,11 @@ impl MixerEngine {
                     "HalfRateBlend requires the GPU mixer, use HalfRateDecimate on CPU".into(),
                 ));
             }
-            Backend::Cpu(_) => {}
+            Backend::Cpu(_) => {
+                let _ = dither;
+            }
             #[cfg(feature = "gpu")]
-            Backend::Gpu(gpu) => gpu.set_blend(blend, self.pools.nv12.stats().capacity)?,
+            Backend::Gpu(gpu) => gpu.set_stream(mode, dither, &self.pools)?,
         }
         Ok(self)
     }
@@ -428,7 +450,7 @@ impl MixerEngine {
         tick: ClockTick,
         inputs: &[InputReceiver; 4],
     ) -> Result<Option<RenderJob>, MediaError> {
-        self.render_for(tick, inputs, true)
+        self.render_for(tick, inputs, [true; 2])
     }
 
     // Touch all transfer pages, actual source layouts and shaders before creating
@@ -436,7 +458,7 @@ impl MixerEngine {
     pub(super) fn prime(
         &mut self,
         inputs: &[InputReceiver; 4],
-        nv12: bool,
+        lanes: [bool; 2],
     ) -> Result<(), MediaError> {
         let start = Instant::now();
         for index in 0_u32..6 {
@@ -450,7 +472,7 @@ impl MixerEngine {
                 lateness_us: 0,
                 missed_ticks: 0,
             };
-            self.render_for(tick, inputs, nv12)?
+            self.render_for(tick, inputs, lanes)?
                 .ok_or(MediaError::QueueFull)?;
             while self.pending != 0 {
                 drop(self.poll()?);
@@ -479,8 +501,9 @@ impl MixerEngine {
         &mut self,
         tick: ClockTick,
         inputs: &[InputReceiver; 4],
-        nv12: bool,
+        lanes: [bool; 2],
     ) -> Result<Option<RenderJob>, MediaError> {
+        let nv12 = lanes.contains(&true);
         let capacity = match &mut self.backend {
             Backend::Cpu(_) => 1,
             #[cfg(feature = "gpu")]
@@ -513,7 +536,7 @@ impl MixerEngine {
             #[cfg(feature = "gpu")]
             Backend::Gpu(gpu) => {
                 let readback = nv12 || job.uyvy;
-                let submitted = gpu.submit_for(job, readback);
+                let submitted = gpu.submit_for(job, readback, lanes);
                 if submitted.is_ok() && readback {
                     // UYVY is the second plane in the combined packed buffer.
                     self.metrics.nv12_readbacks += 1;

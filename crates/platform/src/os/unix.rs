@@ -6,11 +6,22 @@ impl ProAudio {
     pub const fn enter() -> Self {
         Self
     }
+    /// Keep the caller's policy unchanged, including on unprivileged Linux hosts.
+    #[must_use]
+    pub const fn master_clock() -> Self {
+        Self
+    }
     #[must_use]
     pub const fn active(&self) -> bool {
         false
     }
 }
+#[test]
+fn master_clock_does_not_require_scheduler_privileges() {
+    let guard = ProAudio::master_clock();
+    assert!(!guard.active());
+}
+
 #[derive(Default)]
 pub struct Execution {
     live: bool,

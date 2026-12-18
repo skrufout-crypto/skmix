@@ -23,6 +23,48 @@ fn nv12(pts: i64) -> VideoFrame {
 }
 
 #[test]
+fn independent_recording_never_receives_the_stream_quantizer() {
+    for mode in [
+        StreamFpsMode::ProjectNative,
+        StreamFpsMode::HalfRateDecimate,
+    ] {
+        let handle = EncodeHandle::default();
+        let (stream_tx, stream_rx) = bounded(4);
+        let (record_tx, record_rx) = bounded(4);
+        *handle.lanes[0].tx.write() = Some(Ingress::new(
+            stream_tx,
+            mode,
+            mode.output_fps(FrameRate::Fps50),
+        ));
+        *handle.lanes[1].tx.write() = Some(Ingress::new(
+            record_tx,
+            StreamFpsMode::ProjectNative,
+            FrameRate::Fps50,
+        ));
+        assert_eq!(handle.video_lanes(), [true, true]);
+        let native = nv12(0);
+        let stream = nv12(0);
+        handle.try_video_pair(&native, Some(&stream)).unwrap();
+        let Work::Video(frame, _, _) = stream_rx.try_recv().unwrap() else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(&frame.buffer, &stream.buffer));
+        let Work::Video(frame, _, _) = record_rx.try_recv().unwrap() else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(&frame.buffer, &native.buffer));
+        handle
+            .try_video_lanes(&stream, None, [true, false])
+            .unwrap();
+        assert!(record_rx.is_empty());
+        assert_eq!(stream_rx.len(), 1);
+        assert!(handle.try_video_pair(&native, Some(&nv12(1800))).is_err());
+        assert_eq!(record_rx.len(), 1);
+        assert_eq!(stream_rx.len(), 1);
+    }
+}
+
+#[test]
 fn rejected_or_skipped_pairs_keep_the_idr_and_do_not_interrupt_native_recording() {
     let handle = EncodeHandle::default();
     let (stream_tx, stream_rx) = bounded(4);
@@ -184,6 +226,69 @@ fn mock_worker(packets_done: Receiver<bool>, join: JoinHandle<Result<(), MediaEr
         join,
         retiring: false,
     }
+}
+
+#[test]
+fn pending_srt_promotion_allows_shutdown_and_cannot_publish_after_revocation() {
+    let pipe =
+        Arc::new(EncodePipeline::new(&AppConfig::default().encode, FrameRate::Fps60, 192).unwrap());
+    let lane = &pipe.handle.lanes[0];
+    let (tx, rx) = bounded(1);
+    lane.subscribe(
+        OutputId::Srt,
+        1,
+        PacketQueue::new(8),
+        Some(Ingress::new(
+            tx,
+            StreamFpsMode::ProjectNative,
+            FrameRate::Fps60,
+        )),
+    );
+    lane.meter.lock().active = true;
+    let (notify, packets_done) = bounded(1);
+    let (queued, ready) = bounded(1);
+    let worker_lane = lane.clone();
+    let join = thread::spawn(move || {
+        let Work::Share(deadline, ack) = rx.recv().unwrap() else {
+            unreachable!()
+        };
+        queued.send(deadline).unwrap();
+        // Simulate work queued behind a video submission until stop
+        // disconnects the lane. Even a late success cannot install a route.
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
+        assert!(!worker_lane.promotion_active(deadline));
+        let _ = ack.send(Ok(()));
+        notify.send(true).unwrap();
+        Ok(())
+    });
+    pipe.control.lock().workers[0] = Some(mock_worker(packets_done, join));
+    let attaching = pipe.clone();
+    let waiter = thread::spawn(move || attaching.attach(OutputId::Rtmp1, PacketQueue::new(8)));
+    let deadline = ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(lane.promotion_active(deadline));
+    assert!(matches!(
+        pipe.attach(OutputId::Rtmp2, PacketQueue::new(8)),
+        Err(MediaError::QueueFull)
+    ));
+    pipe.stop().unwrap();
+    assert!(matches!(
+        waiter.join().unwrap(),
+        Err(MediaError::Disconnected)
+    ));
+    assert!(lane.outputs.read().iter().all(Option::is_none));
+}
+
+#[test]
+fn expired_srt_promotion_cannot_start_a_handover() {
+    let lane = Lane::default();
+    let expired = Instant::now();
+    *lane.promotion.lock() = Some(expired);
+    assert!(!lane.promotion_active(expired));
+    let other = expired + Duration::from_secs(3);
+    assert!(!lane.promotion_active(other));
 }
 
 #[test]

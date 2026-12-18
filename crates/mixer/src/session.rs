@@ -37,6 +37,10 @@ pub trait MixerSink: Send {
     fn wants_nv12(&self) -> bool {
         true
     }
+    /// Separate demand for stream and independent REC, sampled at submission.
+    fn nv12_lanes(&self) -> [bool; 2] {
+        [self.wants_nv12(); 2]
+    }
     /// Ask the session to use idle time for early delivery to a scheduled output.
     fn early_delivery(&self) -> bool {
         false
@@ -190,7 +194,7 @@ impl MixerSession {
         if let Some(flag) = sink.wants_uyvy() {
             self.engine.set_uyvy(flag);
         }
-        self.engine.prime(&self.inputs, sink.wants_nv12())?;
+        self.engine.prime(&self.inputs, sink.nv12_lanes())?;
         #[cfg(feature = "gpu")]
         if let Some(views) = self.engine.initial_views() {
             sink.views(views);
@@ -229,7 +233,7 @@ impl MixerSession {
         }
         let job = self
             .engine
-            .render_for(tick, &self.inputs, sink.wants_nv12())?;
+            .render_for(tick, &self.inputs, sink.nv12_lanes())?;
         self.audio
             .tick(tick, self.engine.metrics().slates.map(|lost| !lost))?;
         #[cfg(feature = "gpu")]

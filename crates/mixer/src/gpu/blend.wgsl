@@ -11,7 +11,7 @@ fn remember(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // Average both RGBA16F samples before conversion to Y'CbCr, chroma
-// subsampling, Bayer dithering and the final NV12 quantization.
+// subsampling, optional Bayer dithering and final NV12 quantization.
 @compute @workgroup_size(8, 8)
 fn average(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= textureDimensions(current)) { return; }

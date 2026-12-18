@@ -1,7 +1,10 @@
 //! Single-clock, four-channel mixer. The engine is also usable without a window or a GPU.
 #![forbid(unsafe_code)]
 
-use std::time::Instant;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 
 use skmix_core::{
     ChannelId, ColorMatrix, ColorRange, FramePool, FrameRate, MediaError, PixelFormat, Pts90k,
@@ -79,10 +82,12 @@ impl RenderJob {
 #[derive(Clone, Debug)]
 pub struct ProgramFrame {
     pub job: RenderJob,
-    /// Full-rate Program for recording, raw outputs and native/decimate encoding.
+    /// Lanes requested when submitted, in stream / independent record order.
+    pub nv12_lanes: [bool; 2],
+    /// Full-rate Program. Uses the independent quantizer while REC is active.
     pub nv12: VideoFrame,
-    /// Only for GPU blend. Arrives with the second tick of a complete pair,
-    /// stamped with the first tick's PTS and the half-rate sequence number.
+    /// Stream-only quantization, or the result of GPU blend on the second
+    /// tick of a pair, stamped with its first PTS and half-rate sequence.
     pub stream_nv12: Option<VideoFrame>,
     pub uyvy: Option<VideoFrame>,
     pub gpu_ns: Option<u64>,
@@ -92,6 +97,7 @@ pub struct ProgramFrame {
 pub struct ProgramPools {
     pub nv12: FramePool,
     pub uyvy: FramePool,
+    stream: Arc<OnceLock<FramePool>>,
 }
 
 impl ProgramPools {
@@ -102,7 +108,20 @@ impl ProgramPools {
         Self {
             nv12: FramePool::new("program-nv12", capacity, NV12_BYTES),
             uyvy: FramePool::new("program-uyvy", capacity, UYVY_BYTES),
+            stream: Arc::default(),
         }
+    }
+
+    /// Created once before playback only for separate stream conversions.
+    #[must_use]
+    pub fn stream_nv12(&self) -> Option<&FramePool> {
+        self.stream.get()
+    }
+
+    #[cfg(feature = "gpu")]
+    fn prepare_stream(&self) {
+        self.stream
+            .get_or_init(|| FramePool::new("stream-nv12", self.nv12.stats().capacity, NV12_BYTES));
     }
 
     /// Acquire both leases before touching either plane. A full optional
@@ -142,6 +161,7 @@ impl ProgramPools {
         );
         Ok(ProgramFrame {
             job,
+            nv12_lanes: [true; 2],
             nv12: job.wrap(yuv, PixelFormat::Nv12)?,
             stream_nv12: None,
             uyvy: packed

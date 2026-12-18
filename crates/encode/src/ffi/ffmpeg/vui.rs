@@ -63,7 +63,7 @@ impl Vui {
                 (c"transfer_characteristics", 1),
                 (c"matrix_coefficients", 1),
                 (c"video_full_range_flag", 0),
-                (c"fixed_frame_rate_flag", 1),
+                (c"level", i64::from(ctx.level)),
             ] {
                 check(
                     av::av_opt_set_int((*raw).private, name.as_ptr(), value, 0),
@@ -72,6 +72,9 @@ impl Vui {
             }
             // H.264 VUI counts two ticks per progressive frame. Derive
             // timing from this codec's rate, never from the Program clock.
+            // Preserve fixed_frame_rate_flag. Some MFTs leave it clear and
+            // h264_metadata would reject the inferred low_delay_hrd_flag
+            // if only the former were overwritten.
             check(
                 av::av_opt_set_q(
                     (*raw).private,
